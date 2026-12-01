@@ -397,6 +397,9 @@ def init_db_collections() -> None:
         db['app_warnings'].create_index([('user', 1)])
         # The open "not found" count beside the Audit Log link, on every page.
         db['app_warnings'].create_index([('resolved', 1), ('warning_type', 1)])
+        # One-time keys of sent forms (see _claim_submission): two days is
+        # far longer than any resend, after which they go by themselves.
+        db['form_submissions'].create_index([('at', 1)], expireAfterSeconds=2 * 86400)
 
         # Also index the collections the rest of the app queries heavily,
         # since dispense/receive/reports all filter or sort on these.
@@ -1099,6 +1102,35 @@ def _push_reminder(db: Any, sale: Doc) -> str:
     return note
 
 
+def _claim_submission(db: Any, kind: str, key: Any) -> str | None | bool:
+    """Claim a form's one-time key before anything is written.
+
+    Every Point of Sale form carries a fresh random key. The first send
+    claims it; the same form sent again - a double press, a slow connection
+    retried, the browser's back button and resend - finds it taken and
+    writes nothing. The claim is one atomic insert, so even two sends at the
+    same moment cannot both win. Returns the claim id, False when the key
+    was already used, or None when there is no usable key (an old page still
+    open), in which case the sale goes ahead as before.
+    """
+    key = str(key or '').strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{32}', key):
+        return None
+    sid = f'{kind}:{key}'
+    try:
+        db['form_submissions'].insert_one({'_id': sid, 'user': (session.get('user') or {}).get('name'),
+                                           'at': datetime.utcnow()})
+    except DuplicateKeyError:
+        return False
+    return sid
+
+
+def _release_submission(db: Any, claimed: Any) -> None:
+    """Free a key when nothing was saved, so the corrected form can be sent."""
+    if isinstance(claimed, str):
+        db['form_submissions'].delete_one({'_id': claimed})
+
+
 @app.route('/sell', methods=['GET', 'POST'])
 @login_required
 def sell() -> ResponseReturnValue:
@@ -1106,19 +1138,23 @@ def sell() -> ResponseReturnValue:
     if request.method == 'GET':
         return render_template('sell.html', nav_links=get_nav_links(),
                                message=message, message_class=message_class,
-                               payment_methods=PAYMENT_METHODS, form={})
+                               payment_methods=PAYMENT_METHODS, form={},
+                               submission_key=uuid4().hex)
     form = request.form
     try:
         db = get_mongo_client()[DB_NAME]
         medications, transactions = db['medications'], db['transactions']
         current_user = session['user']['name']
+        claimed: str | None | bool = None
 
         def refuse(msg: str, cls: str = 'error') -> ResponseReturnValue:
             # The basket is kept on screen, so the cashier fixes one line
             # rather than ringing the whole sale up again.
+            _release_submission(db, claimed)
             return render_template('sell.html', nav_links=get_nav_links(),
                                    message=msg, message_class=cls,
-                                   payment_methods=PAYMENT_METHODS, form=form), 422
+                                   payment_methods=PAYMENT_METHODS, form=form,
+                                   submission_key=uuid4().hex), 422
 
         lines, problem = _sale_lines_from_form(form)
         if problem:
@@ -1220,7 +1256,24 @@ def sell() -> ResponseReturnValue:
                 return refuse(f'Amount tendered M{tendered:.2f} is less than the total M{total:.2f}.')
             change = _money(tendered - total)
 
+        # Every check has passed: claim the form's one-time key before
+        # anything is written, so the same sale sent again is never rung up
+        # twice. The repeat is taken to the receipt of the sale already made.
+        claimed = _claim_submission(db, 'sale', form.get('submission_key'))
+        if claimed is False:
+            first = db['form_submissions'].find_one(
+                {'_id': f"sale:{str(form.get('submission_key')).strip().lower()}"}) or {}
+            write_app_warning('repeat_submission',
+                              f'The same sale form was sent again by {current_user}; ignored, '
+                              f'nothing was sold twice.')
+            flash('Already saved - that was the same sale sent again, so it was ignored. '
+                  'Nothing was sold twice.', 'partial')
+            if first.get('receipt_no'):
+                return redirect(url_for('receipt', receipt_no=first['receipt_no']))
+            return redirect(url_for('sell'))
         receipt_no = _next_receipt_no(db)
+        if isinstance(claimed, str):
+            db['form_submissions'].update_one({'_id': claimed}, {'$set': {'receipt_no': receipt_no}})
         entered_at = datetime.utcnow()
         # A paper sale is dated when it happened, so the register, the cash-up
         # and the stock movement all fall on the right day.
@@ -1296,7 +1349,7 @@ def sell() -> ResponseReturnValue:
         return render_template('sell.html', nav_links=get_nav_links(),
                                message='Database connection failed. Nothing was sold.',
                                message_class='error', payment_methods=PAYMENT_METHODS,
-                               form=form), 500
+                               form=form, submission_key=uuid4().hex), 500
 
 
 # ---------------------------------------------------------------------------
