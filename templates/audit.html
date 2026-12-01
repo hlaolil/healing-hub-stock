@@ -5,6 +5,13 @@
     place. -#}
 {% block title %}Audit &amp; Error Log &middot; The Healing Hub Pharmacy{% endblock %}
 {% block heading %}Audit &amp; Error Log{% endblock %}
+{% block page_styles %}
+<style>
+.aw-open { background: #fff7e0; border-left: 4px solid #d97706; padding: 6px 10px; }
+.aw-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+.aw-actions input[type=text] { flex: 1; min-width: 16em; }
+</style>
+{% endblock %}
 {% block content %}{% if message %}
     <p class="message {% if 'deleted' in message|lower %}success{% else %}error{% endif %}">{{ message }}</p>
 {% endif %}
@@ -32,6 +39,7 @@
             <label>Search:</label>
             <input name="search" type="text" value="{{ search or '' }}" placeholder="User, action, target, medication...">
         </div>
+        {% if only %}<input type="hidden" name="only" value="{{ only }}">{% endif %}
         <div class="button-div">
             <input type="submit" value="Filter">
             <button type="submit" name="export" value="csv" formnovalidate>Download CSV</button>
@@ -117,32 +125,57 @@ Beginning + Received &minus; Dispensed &plusmn; Adjustment = Current.</p>
 {% elif view == 'warnings' %}
 <h2>Business Warnings ({{ entries|length }})</h2>
 <p>Handled conditions that are not bugs — a medication wasn't found, stock was insufficient, or a transaction no longer exists. These don't crash the app, but are worth reviewing.</p>
+<p class="aw-open">{% if unresolved %}<strong>{{ unresolved }} "not found" warning(s) not yet resolved</strong> &mdash; they show beside the Audit Log link until marked resolved.
+    {% if only != 'unresolved' %}<a href="{{ url_for('audit_log', view='warnings', only='unresolved') }}">Show only those</a>{% else %}<a href="{{ url_for('audit_log', view='warnings') }}">Show all warnings</a>{% endif %}
+{% else %}No "not found" warnings are waiting to be resolved.{% endif %}</p>
+<form method="POST" action="{{ url_for('resolve_warnings') }}" id="aw-form">
+{% set any_resolved = entries|selectattr('resolved')|list|length %}
+{% if unresolved or any_resolved %}
+<div class="aw-actions">
+    {% if unresolved %}
+    <input type="text" name="note" maxlength="200" placeholder="What was done (optional), e.g. renamed, added to the list">
+    <button type="submit" name="action" value="resolve_selected">Mark Ticked Resolved</button>
+    <button type="submit" name="action" value="resolve_all"
+            onclick="return confirm('Mark all {{ unresolved }} open &quot;not found&quot; warning(s) resolved?');">Mark All Resolved</button>
+    {% endif %}
+    {% if any_resolved %}
+    <button type="submit" name="action" value="unresolve_selected">Unmark Ticked</button>
+    {% endif %}
+</div>
+{% endif %}
 <div class="table-scroll"><table>
     <thead>
         <tr>
+            <th></th>
             <th>Timestamp</th>
             <th>Type</th>
             <th>Message</th>
             <th>User</th>
             <th>Path</th>
             <th>Details</th>
+            <th>Resolved</th>
         </tr>
     </thead>
     <tbody>
     {% for e in entries %}
-        <tr class="close-to-expire">
+        {% set is_nf = (e.warning_type or '').endswith('_not_found') %}
+        <tr class="{{ 'normal' if e.resolved else 'close-to-expire' }}">
+            <td>{% if is_nf %}<input type="checkbox" name="warning_id" value="{{ e._id|string }}" style="width:auto;"
+                {%- if e.resolved %} title="Tick and press Unmark Ticked to reopen"{% endif %}>{% endif %}</td>
             <td>{{ e.timestamp.strftime('%Y-%m-%d %H:%M:%S') }}</td>
             <td>{{ e.warning_type }}</td>
             <td>{{ e.message }}</td>
             <td>{{ e.user }}</td>
             <td>{{ e.path }}</td>
             <td><pre style="white-space: pre-wrap; margin: 0; font-size: 12px;">{{ e.context }}</pre></td>
+            <td>{% if e.resolved %}&#10003; {{ e.resolved_by }}<br><small>{{ e.resolved_at.strftime('%Y-%m-%d %H:%M') if e.resolved_at else '' }}{% if e.resolution_note %} &mdash; {{ e.resolution_note }}{% endif %}</small>{% elif is_nf %}<em>open</em>{% else %}-{% endif %}</td>
         </tr>
     {% else %}
-        <tr><td colspan="6">No business warnings found.</td></tr>
+        <tr><td colspan="8">No business warnings found.</td></tr>
     {% endfor %}
     </tbody>
 </table></div>
+</form>
 {% else %}
 <h2>Application Errors ({{ entries|length }})</h2>
 <div class="table-scroll"><table>

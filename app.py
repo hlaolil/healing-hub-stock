@@ -395,6 +395,8 @@ def init_db_collections() -> None:
         db['app_warnings'].create_index([('timestamp', -1)])
         db['app_warnings'].create_index([('warning_type', 1)])
         db['app_warnings'].create_index([('user', 1)])
+        # The open "not found" count beside the Audit Log link, on every page.
+        db['app_warnings'].create_index([('resolved', 1), ('warning_type', 1)])
 
         # Also index the collections the rest of the app queries heavily,
         # since dispense/receive/reports all filter or sort on these.
@@ -584,7 +586,12 @@ def get_nav_links() -> str:
         # but any HTML characters in the name are neutralised.
         name = escape(user.get('name', user.get('login', 'User')))
         add_med_link = '<a href="/add-medication">Add Medication</a> | ' if is_admin else ''
-        audit_link = '<a href="/audit">Audit Log</a> | ' if is_admin else ''
+        # "Not found" warnings no one has looked at yet show beside the link,
+        # and lead straight to them; marking them resolved clears the number.
+        unresolved = _unresolved_not_found_count() if is_admin else 0
+        audit_link = ('' if not is_admin else
+                      f'<a href="/audit?view=warnings&amp;only=unresolved">Audit Log <strong>({unresolved})</strong></a> | '
+                      if unresolved else '<a href="/audit">Audit Log</a> | ')
         # NEW (Stock Take): admin-only physical count page.
         stock_take_link = '<a href="/stock-take">Stock Take</a> | ' if is_admin else ''
         owner_link = '<a href="/owner-reports">Owner Reports</a> | ' if is_admin else ''
@@ -5650,6 +5657,18 @@ def _xlsx_download(filename: str, title: str, headings: list[str], rows: list[li
     return resp
 
 
+# "Not found" warnings (a medication or transaction that could not be found)
+# stay open until an admin marks them resolved on the audit log.
+NOT_FOUND_OPEN: Query = {'warning_type': {'$regex': '_not_found$'}, 'resolved': {'$ne': True}}
+
+
+def _unresolved_not_found_count() -> int:
+    try:
+        return get_mongo_client()[DB_NAME]['app_warnings'].count_documents(NOT_FOUND_OPEN)
+    except Exception:
+        return 0
+
+
 def _upload_rows_for_list(upload: Any, names: list[str]) -> Doc:
     """A ward's list - item and quantity - read for the issue and request forms."""
     table = _find_table(_read_upload(upload), ['med', 'units', 'qty', 'packs', 'note'],
@@ -7586,7 +7605,7 @@ def audit_log() -> ResponseReturnValue:
             for e in entries:
                 e['discrepancy_label'] = DISCREPANCY_LABELS.get(e.get('discrepancy_type'), '-')
         elif view == 'warnings':
-            query = {}
+            query = dict(NOT_FOUND_OPEN) if request.args.get('only') == 'unresolved' else {}
             if date_query:
                 query['timestamp'] = date_query
             if search:
@@ -7626,7 +7645,9 @@ def audit_log() -> ResponseReturnValue:
             entries=entries,
             start_date=start_date,
             end_date=end_date,
-            search=search
+            search=search,
+            only=request.args.get('only') or '',
+            unresolved=_unresolved_not_found_count(),
         )
     except ServerSelectionTimeoutError:
         return render_template(
@@ -7635,6 +7656,61 @@ def audit_log() -> ResponseReturnValue:
             message="Database connection failed. Please try again later.",
             view=view, entries=[], start_date=start_date, end_date=end_date, search=search
         ), 500
+
+
+@app.route('/audit/resolve', methods=['POST'])
+@login_required
+def resolve_warnings() -> ResponseReturnValue:
+    """Mark "not found" warnings resolved: the ticked ones, or all that are
+    open. Resolved warnings stay on the log (with who resolved them and
+    when) but no longer count beside the Audit Log link. "Unmark" reopens
+    ticked resolved ones, so they count again."""
+    if session['user'].get('role') != 'admin':
+        flash('Access denied. Only admins can resolve warnings.', 'error')
+        return redirect('/reports')
+    db = get_mongo_client()[DB_NAME]
+    who = session['user'].get('name')
+    if request.form.get('action') == 'unresolve_selected':
+        reopen = []
+        for raw in request.form.getlist('warning_id'):
+            try:
+                reopen.append(ObjectId(raw))
+            except Exception:
+                continue
+        n = db['app_warnings'].update_many(
+            {'_id': {'$in': reopen}, 'resolved': True},
+            {'$set': {'resolved': False, 'reopened_by': who, 'reopened_at': datetime.utcnow()},
+             '$unset': {'resolved_by': '', 'resolved_at': '', 'resolution_note': ''}}).modified_count
+        if n:
+            write_audit_entry('UPDATE', 'app_warning', f'{n} warning(s)',
+                              f'{n} "not found" warning(s) unmarked as resolved by {who}')
+            flash(f'{n} warning(s) reopened: they count beside the Audit Log link again.')
+        else:
+            flash('Tick resolved warnings to unmark first.', 'error')
+        return redirect(url_for('audit_log', view='warnings'))
+    query: Query = dict(NOT_FOUND_OPEN)
+    if request.form.get('action') != 'resolve_all':
+        ids = []
+        for raw in request.form.getlist('warning_id'):
+            try:
+                ids.append(ObjectId(raw))
+            except Exception:
+                continue
+        if not ids:
+            flash('Tick the warnings to mark resolved first.', 'error')
+            return redirect(url_for('audit_log', view='warnings', only='unresolved'))
+        query['_id'] = {'$in': ids}
+    note = ' '.join((request.form.get('note') or '').split())[:200]
+    done = db['app_warnings'].update_many(query, {'$set': {
+        'resolved': True, 'resolved_by': who, 'resolved_at': datetime.utcnow(),
+        **({'resolution_note': note} if note else {})}}).modified_count
+    if done:
+        write_audit_entry('UPDATE', 'app_warning', f'{done} warning(s)',
+                          f'{done} "not found" warning(s) marked resolved by {who}'
+                          + (f': {note}' if note else ''))
+    left = _unresolved_not_found_count()
+    flash(f'{done} warning(s) marked resolved.' + (f' {left} still open.' if left else ' None left open.'))
+    return redirect(url_for('audit_log', view='warnings', only='unresolved' if left else ''))
 
 
 @app.route('/sales/void', methods=['POST'])
