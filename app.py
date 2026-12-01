@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import re
+import calendar
 import csv
 import hmac
 import io
@@ -3498,6 +3499,77 @@ def correct_expiry() -> ResponseReturnValue:
     return redirect(url_for('reports', report_type=report_type))
 
 
+OUT_OF_STOCK_BANDS = [            # (upper limit in months, label), in order
+    (1, 'Under 1 month'),
+    (3, '1 to 3 months'),
+    (6, '3 to 6 months'),
+    (12, '6 to 12 months'),
+    (None, 'Over 12 months'),
+]
+NEVER_IN_STOCK = 'Never in stock on record'
+
+
+def _months_before(day: Any, n: int) -> Any:
+    """The same date n calendar months earlier (31 May less 3 -> 28/29 Feb)."""
+    y, m = day.year, day.month - n
+    while m < 1:
+        m, y = m + 12, y - 1
+    return day.replace(year=y, month=m, day=min(day.day, calendar.monthrange(y, m)[1]))
+
+
+def _out_of_stock_ages(transactions: Collection, items: Docs, end_dt: datetime | None,
+                       report_date: Any) -> Docs:
+    """How long each item on the Out of Stock List has been out, grouped.
+
+    For each item, the ledger is walked back from the report date to the
+    last entry that took the balance from something to zero: that is when it
+    ran out. An item with no such entry has never had stock on record. The
+    list comes back grouped (under 1 month, 1-3, 3-6, 6-12, over 12, never),
+    longest out first within each group, each item carrying out_since,
+    months_out and out_band.
+    """
+    if not items:
+        return items
+    if end_dt is None:
+        end_dt = datetime.utcnow()
+    cutoff = end_dt.astimezone(timezone.utc).replace(tzinfo=None) if end_dt.tzinfo else end_dt
+    by_med: defaultdict[str, list[Doc]] = defaultdict(list)
+    for t in transactions.find(
+            {'med_name': {'$in': [m['name'] for m in items]}, 'timestamp': {'$lte': cutoff},
+             'type': {'$in': list(CONTROLLED_DIRECTION)}},
+            {'_id': 0, 'med_name': 1, 'type': 1, 'quantity': 1, 'timestamp': 1}):
+        by_med[t.get('med_name', '')].append(t)
+    order = {label: i for i, (_, label) in enumerate(OUT_OF_STOCK_BANDS)}
+    order[NEVER_IN_STOCK] = len(order)
+    for m in items:
+        bal = 0.0                                     # out of stock on the report date
+        since: datetime | None = None
+        for t in sorted(by_med.get(m['name'], []), key=lambda t: t['timestamp'], reverse=True):
+            before = bal - _tx_effect(t)
+            if before > 0:                            # this entry emptied the shelf
+                since = t['timestamp']
+                break
+            bal = before
+        m['_since'] = since
+        if since is None:
+            m['out_since'], m['months_out'], m['out_band'] = '-', '-', NEVER_IN_STOCK
+            m['_days_out'] = 10 ** 6
+            continue
+        since_day = datetime.strptime(to_local(since, '%Y-%m-%d'), '%Y-%m-%d').date()
+        days = max(0, (report_date - since_day).days)
+        m['out_since'] = to_local(since, '%Y-%m-%d')
+        m['months_out'] = f'{days / 30.44:.1f}'
+        m['_days_out'] = days
+        m['_since_day'] = since_day
+        # By calendar months, counted back from the report date: out since
+        # 24 August is "1 to 3 months" on 24 November, and over 3 months from
+        # the next day - the same rule the dashboard uses to leave items out.
+        m['out_band'] = next(label for limit, label in OUT_OF_STOCK_BANDS
+                             if limit is None or since_day >= _months_before(report_date, limit))
+    items.sort(key=lambda m: (order[m['out_band']], -m['_days_out'], m['name']))
+    return items
+
+
 @app.route('/reports', methods=['GET', 'POST'])
 @login_required
 def reports() -> ResponseReturnValue:
@@ -3658,6 +3730,7 @@ def reports() -> ResponseReturnValue:
                             report_title = f'Near Expired Drug List as of {end_date}'
                         elif report_type == 'out_of_stock_list':
                             stock_data   = [m for m in stock_data if m['status'] == 'out-of-stock']
+                            stock_data   = _out_of_stock_ages(transactions, stock_data, end_dt, report_date)
                             report_title = f'Out of Stock List as of {end_date}'
 
                     elif report_type == 'inventory':
@@ -4341,6 +4414,9 @@ def reports() -> ResponseReturnValue:
             'reports.html',
             report_type=report_type, report_data=report_data,
             receive_list=receive_list, stock_data=stock_data,
+            oos_bands=({label: n for label in [b for _, b in OUT_OF_STOCK_BANDS] + [NEVER_IN_STOCK]
+                        if (n := sum(1 for m in stock_data if m.get('out_band') == label))}
+                       if report_type == 'out_of_stock_list' else {}),
             controlled_register=controlled_register, order_request=order_request,
             category=cat, category_label=cat_label,
             monthly=monthly, writeoffs=writeoffs, writeoff_totals=writeoff_totals,
@@ -4742,7 +4818,8 @@ CSV_REPORTS = {
         ('name', 'Medication'), ('balance', 'Balance'),
         ('expiry_date', 'Expiry Date'), ('batch', 'Batch'), ('price', 'Unit Price')]),
     'out_of_stock_list': ('Out of Stock', 'stock_data', [
-        ('name', 'Medication'), ('balance', 'Balance'),
+        ('name', 'Medication'), ('balance', 'Balance'), ('out_band', 'Out of Stock For'),
+        ('out_since', 'Out Since'), ('months_out', 'Months Out'),
         ('expiry_date', 'Expiry Date'), ('batch', 'Batch')]),
     'expiry_writeoffs': ('Losses', 'writeoffs', [
         ('date', 'Date'), ('med_name', 'Item Description'), ('quantity', 'Qty'),
@@ -6059,7 +6136,8 @@ def _controlled_delta(tx: Doc) -> float:
 # they have their own small log (/meeting-log) and are counted from there.
 # -----------------------------------------------------------------------
 STOCKOUT_OBJECTIVE_PCT = 10.0       # no more than 10% of items out of stock
-STOCKOUT_DORMANT_MONTHS = 6         # at zero longer than this: left out of the rate
+EXPIRY_TARGET_PER_YEAR = 2000.0     # expired stock written off: no more than M2,000 a year
+STOCKOUT_DORMANT_MONTHS = 3         # at zero longer than this: left out of the rate
 FULL_COUNTS_PER_YEAR = 2            # two full stock counts a year, one per half
 # A stock take is a FULL count when it counted at least this share of the
 # items on the books; anything less is a spot or partial count.
@@ -6075,82 +6153,47 @@ def _local_month_bounds(y: int, m: int) -> tuple[datetime, datetime]:
     return start - off, end - off
 
 
-def _meeting_month_choices(n: int = 12) -> list[tuple[str, str]]:
-    """('YYYY-MM', 'November 2026') for the last n months, newest first."""
-    today = local_now()
-    y, m = today.year, today.month
-    out = []
-    for _ in range(n):
-        out.append((f'{y:04d}-{m:02d}', datetime(y, m, 1).strftime('%B %Y')))
-        m -= 1
-        if m == 0:
-            m, y = 12, y - 1
-    return out
-
-
-def _default_meeting_month() -> str:
-    """The month a meeting reports on: the last COMPLETE month. A meeting
-    early in December reports on November, which is what the agenda means."""
-    t = local_now()
-    y, m = (t.year, t.month - 1) if t.month > 1 else (t.year - 1, 12)
-    return f'{y:04d}-{m:02d}'
-
-
 def _tx_effect(tx: Doc) -> float:
     """What one transaction did to the shelf balance, signed. Direction comes
     from the type, never the stored sign (see CONTROLLED_DIRECTION)."""
-    kind = tx.get('type')
+    kind = str(tx.get('type') or '')
     qty = tx.get('quantity', 0) or 0
     if kind == 'adjustment':
         return qty
     return CONTROLLED_DIRECTION.get(kind, 0) * abs(qty)
 
 
-def _meeting_kpis(db: Any, y: int, m: int, cat: str) -> Doc:
-    start, end = _local_month_bounds(y, m)
+def _meeting_kpis(db: Any, cat: str, today: datetime | None = None) -> Doc:
+    """The staff meeting's pharmacy indicators, for the YEAR TO DATE:
+    1 January (pharmacy time) to now. today, in pharmacy time, is for tests."""
+    now_local = today or local_now()
+    y, m = now_local.year, now_local.month
+    start, _ = _local_month_bounds(y, 1)
+    end = now_local - timedelta(hours=PHARMACY_UTC_OFFSET_HOURS) + timedelta(seconds=1)
     meds = _by_name(db['medications'].find(_active(_category_filter(cat)),
                                            {'_id': 0, 'name': 1, 'balance': 1}))
     names = [d.get('name', '') for d in meds]
 
-    # --- 1. Stock-out: did the balance touch zero at ANY point? ----------
-    # Start from today's balance, undo everything after the month to get the
-    # closing balance, then walk backwards. The lowest point inside the month
-    # is what the shelf got down to.
-    #
-    # An item that has sat at zero for more than six months is no longer a
-    # stock-out to be managed — it is dormant or discontinued — so it is left
-    # out of the rate entirely, from both the items counted and the items
-    # tracked, and listed separately. The walk therefore goes back to the
-    # start of the six months ending with the chosen month.
-    dy, dm = y, m - (STOCKOUT_DORMANT_MONTHS - 1)
-    while dm < 1:
-        dm, dy = dm + 12, dy - 1
-    dormant_from, _ = _local_month_bounds(dy, dm)
-    txs_by_med: defaultdict[str, list[Doc]] = defaultdict(list)
-    for tx in db['transactions'].find(
-            {'timestamp': {'$gte': min(start, dormant_from)}, 'med_name': {'$in': names},
-             'type': {'$in': list(CONTROLLED_DIRECTION)}},
-            {'_id': 0, 'med_name': 1, 'type': 1, 'quantity': 1, 'timestamp': 1}):
-        txs_by_med[tx.get('med_name', '')].append(tx)
-
-    stocked_out, dormant = [], []
-    for d in meds:
-        name = d.get('name', '')
-        bal = d.get('balance', 0) or 0
-        txs = txs_by_med.get(name, [])
-        bal -= sum(_tx_effect(t) for t in txs if t['timestamp'] >= end)
-        closing = bal
-        lowest = highest = bal
-        for t in sorted((t for t in txs if t['timestamp'] < end),
-                        key=lambda t: t['timestamp'], reverse=True):
-            bal -= _tx_effect(t)                      # balance before t
-            if t['timestamp'] >= start:
-                lowest = min(lowest, bal)
-            highest = max(highest, bal)
-        if highest <= 0:                              # zero the whole six months
-            dormant.append(name)
-        elif lowest <= 0:
-            stocked_out.append({'med_name': name, 'zero_at_end': closing <= 0})
+    # --- 1. Stock-out: what is out of stock today ---------------------------
+    # The items at zero now, as on the Out of Stock List. An item that has
+    # been out for more than three months is no longer a stock-out to be
+    # managed — it is dormant or discontinued, or was never stocked — so it is
+    # left out of the rate entirely, from both the items counted and the items
+    # tracked, and listed separately. The three months run back from today to
+    # the same date (24 November -> 24 August).
+    dormant_before = _months_before(now_local.date(), STOCKOUT_DORMANT_MONTHS)
+    out_now = _out_of_stock_ages(
+        db['transactions'], [{'name': d.get('name', '')} for d in meds if (d.get('balance', 0) or 0) <= 0],
+        end, now_local.date())
+    stocked_out: list[Doc] = []
+    dormant: list[str] = []
+    for o in out_now:
+        if o['_since'] is None or o['_since_day'] < dormant_before:
+            dormant.append(o['name'])
+        else:
+            stocked_out.append({'med_name': o['name'], 'out_since': to_local(o['_since'], '%d %b'),
+                                'months_out': o['months_out']})
+    dormant.sort()
     tracked = len(meds) - len(dormant)
     so_pct = (len(stocked_out) / tracked * 100) if tracked else None
 
@@ -6167,30 +6210,55 @@ def _meeting_kpis(db: Any, y: int, m: int, cat: str) -> Doc:
     expired_value = sum(by_med.values())
 
     # --- 3. Full stock counts, year to date --------------------------------
-    # Two a year, so a single month says little: count every stock take closed
-    # from 1 January to the end of the chosen month, and call it full only if
-    # it covered most of the items on the books (all categories).
-    year_start, _ = _local_month_bounds(y, 1)
+    # Every stock take closed since 1 January, called full only if it covered
+    # most of the items on the books (all categories). One still open is
+    # named, so a count in progress is not mistaken for a missing one.
+    #
+    # Full counts must be at least a month apart to count: one closed within
+    # a month of the last full count that counted (a recount, or a count
+    # finished in two parts) is listed but not counted. The last full count of
+    # December is looked at too, so a count early in January a few weeks
+    # after it does not count either.
+    year_start = start
     on_books = db['medications'].count_documents(_active()) or 1
-    full_counts, partial_counts = [], []
+    full_counts: list[Doc] = []
+    partial_counts: list[Doc] = []
+    too_soon: list[Doc] = []
+    last_counted: Any = None                  # local date of the last full count that counted
     for st in db['stock_takes'].find(
-            {'status': 'closed', 'closed_at': {'$gte': year_start, '$lt': end}},
+            {'status': 'closed', 'closed_at': {'$gte': year_start - timedelta(days=31), '$lt': end}},
             {'reference': 1, 'closed_at': 1}).sort('closed_at', 1):
         counted = len(db['stock_take_counts'].distinct(
             'med_name', {'stock_take_id': str(st['_id']), 'counted': {'$ne': None}}))
         cover = counted / on_books * 100
+        closed_day = datetime.strptime(to_local(st.get('closed_at'), '%Y-%m-%d'), '%Y-%m-%d').date()
         entry = {'reference': st.get('reference'), 'coverage': f'{min(cover, 100):.0f}%',
                  'closed': to_local(st.get('closed_at'), '%d %b')}
-        (full_counts if cover >= FULL_COUNT_COVERAGE_PCT else partial_counts).append(entry)
+        is_full = cover >= FULL_COUNT_COVERAGE_PCT
+        apart = last_counted is None or last_counted <= _months_before(closed_day, 1)
+        if st['closed_at'] < year_start:              # last year: only sets the spacing
+            if is_full and apart:
+                last_counted = closed_day
+            continue
+        if not is_full:
+            partial_counts.append(entry)
+        elif apart:
+            full_counts.append(entry)
+            last_counted = closed_day
+        else:
+            entry['after'] = last_counted.strftime('%d %b')
+            too_soon.append(entry)
     # Due by now: one by the end of June, two by the end of December.
     st_due = m * FULL_COUNTS_PER_YEAR // 12
+    st_open = [{'reference': o.get('reference'), 'opened': to_local(o.get('started_at'), '%d %b')}
+               for o in db['stock_takes'].find({'status': 'open'}, {'reference': 1, 'started_at': 1})]
 
     # --- 4. Medication errors -------------------------------------------------
     errors = list(db['medication_errors'].find({'date': {'$gte': start, '$lt': end}}))
     err_types = Counter(e.get('error_type', 'Other') for e in errors)
 
     return {
-        'label': datetime(y, m, 1).strftime('%B %Y'),
+        'label': f"1 January to {now_local.strftime('%d %B %Y').lstrip('0')}",
         'tracked': tracked,
         'stocked_out': stocked_out,
         'dormant': dormant, 'dormant_months': STOCKOUT_DORMANT_MONTHS,
@@ -6200,11 +6268,17 @@ def _meeting_kpis(db: Any, y: int, m: int, cat: str) -> Doc:
         'expired_items': len(by_med),
         'expired_lines': len(expired_lines),
         'expired_value': f'M{expired_value:,.2f}',
+        'expired_target': f'M{EXPIRY_TARGET_PER_YEAR:,.0f}',
+        'expired_met': expired_value <= EXPIRY_TARGET_PER_YEAR,
+        'expired_left': (f'M{EXPIRY_TARGET_PER_YEAR - expired_value:,.2f} of the year\'s allowance left'
+                         if expired_value <= EXPIRY_TARGET_PER_YEAR
+                         else f'M{expired_value - EXPIRY_TARGET_PER_YEAR:,.2f} over'),
         'expired_by_med': sorted(by_med.items(), key=lambda kv: -kv[1])[:10],
         'year': y,
         'st_done': len(full_counts), 'st_expected': FULL_COUNTS_PER_YEAR,
         'st_due': st_due, 'st_on_track': len(full_counts) >= st_due,
-        'st_full': full_counts, 'st_partial': partial_counts,
+        'st_full': full_counts, 'st_partial': partial_counts, 'st_open': st_open,
+        'st_too_soon': too_soon,
         'st_coverage_rule': f'{FULL_COUNT_COVERAGE_PCT:g}%',
         'errors': len(errors),
         'error_types': sorted(err_types.items(), key=lambda kv: -kv[1]),
@@ -6561,15 +6635,11 @@ def dashboard() -> ResponseReturnValue:
                 key=lambda n: -n['value']
             )[:25]
 
-        kpi_month = request.args.get('kpi_month') or _default_meeting_month()
-        kpi_choices = _meeting_month_choices()
-        if kpi_month not in [c[0] for c in kpi_choices]:
-            kpi_month = _default_meeting_month()
-        kpis = _meeting_kpis(db, int(kpi_month[:4]), int(kpi_month[5:]), cat)
+        kpis = _meeting_kpis(db, cat)
 
         return render_template(
             'dashboard.html', nav_links=get_nav_links(), message=message,
-            kpis=kpis, kpi_month=kpi_month, kpi_choices=kpi_choices,
+            kpis=kpis,
             is_admin=is_admin, month_labels=month_labels, months_back=months_back,
             month_choices=DASHBOARD_MONTH_CHOICES, sort_by=sort_by, limit=limit,
             search=search, category=cat, category_label=CATEGORY_LABELS[cat],

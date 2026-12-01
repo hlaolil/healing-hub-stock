@@ -3,6 +3,7 @@
 {% block heading %}Inventory Reports{% endblock %}
 {% block page_styles %}
 <style>
+tr.oos-band th { background: #e8eef6; text-align: left; color: #1f3b63; }
   .bulk-expiry-bar { background: #fff3cd; border: 1px solid #ffc107;
                      border-radius: 6px; padding: 12px; margin: 10px 0;
                      font-size: 14px; }
@@ -108,6 +109,11 @@ document.addEventListener('DOMContentLoaded', function () {
 </form>
 <h2>{{ report_title }}</h2>
 <p><strong>{{ category_label }}</strong></p>
+{% if report_type == 'out_of_stock_list' and oos_bands %}
+<p style="font-size:13px;">Grouped by how long each item has been out, counted from the
+last time it went to zero.
+{% for band, n in oos_bands.items() %}<strong>{{ band }}:</strong> {{ n }}{% if not loop.last %} &nbsp;|&nbsp; {% endif %}{% endfor %}</p>
+{% endif %}
 {% if report_type == 'expired_list' %}
 <p style="font-size:13px;">This is a <strong>work list</strong>: expired stock still
 on the shelf. Items leave it as you remove them. For the record of what was
@@ -141,11 +147,16 @@ recorded in the audit log.</p>
     <thead>
         <tr>
             {% if is_admin and report_type == 'expired_list' %}<th>Write off</th>{% endif %}
-            <th>Medication</th><th>Balance</th><th>Expiry Date</th><th>Batch</th><th>Price</th><th>Actions</th>
+            <th>Medication</th><th>Balance</th>
+            {% if report_type == 'out_of_stock_list' %}<th>Out Since</th><th>Months Out</th>{% endif %}
+            <th>Expiry Date</th><th>Batch</th><th>Price</th><th>Actions</th>
         </tr>
     </thead>
     <tbody>
     {% for med in stock_data %}
+        {% if report_type == 'out_of_stock_list' and (loop.first or med.out_band != loop.previtem.out_band) %}
+        <tr class="oos-band"><th colspan="8">{{ med.out_band }} &mdash; {{ oos_bands[med.out_band] }} item(s)</th></tr>
+        {% endif %}
         <tr class="{{ med.status }}">
             {% if is_admin and report_type == 'expired_list' %}
             <td>
@@ -159,6 +170,7 @@ recorded in the audit log.</p>
             {% endif %}
             <td>{{ med.name }}</td>
             <td>{{ med.balance }}</td>
+            {% if report_type == 'out_of_stock_list' %}<td>{{ med.out_since }}</td><td>{{ med.months_out }}</td>{% endif %}
             <td>{{ med.expiry_date }}</td>
             <td>{{ med.batch }}</td>
             <td>M{{ "%.2f"|format(med.price) }}</td>
