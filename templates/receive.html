@@ -26,7 +26,7 @@
 .inv-add-form button { width: auto; margin: 0; }
 </style>
 {% endblock %}
-{% block content %}{% include "_medication_options.html" %}
+{% block content %}{% include "_medication_options.html" %}{% include "_stock_hint.html" %}
 
 {% if message %}
 <p class="message {% if 'successfully' in message|lower or 'deleted' in message|lower or 'reduced' in message|lower %}success{% else %}error{% endif %}">
@@ -64,7 +64,7 @@ medication &mdash; change it under Edit Medication.</p>
     <input type="hidden" name="receive_id" value="{{ rx_data.receive_id }}">
     <div class="common-section">
         <div><label>Medication:</label>
-            <input name="med_name" id="med_name" list="med_suggestions" value="{{ rx_data.med_name }}" required autocomplete="off"></div>
+            <input name="med_name" id="med_name" list="med_suggestions" value="{{ rx_data.med_name }}" data-stock="in" data-stock-note="(this receipt included)" required autocomplete="off"></div>
         <div><label>Quantity (single units):</label>
             <input name="quantity" type="number" min="1" value="{{ rx_data.quantity }}" required></div>
         <div><label>Pack Size (units per pack):</label>
@@ -202,7 +202,7 @@ priced singly, leave pack size as 1.</p>
     <input type="hidden" name="delivery_id" value="{{ delivery._id|string }}">
     <div class="common-section">
         <div><label>Medication:</label>
-            <input name="med_name" id="med_name" list="med_suggestions" required autocomplete="off"></div>
+            <input name="med_name" id="med_name" list="med_suggestions" data-stock="in" required autocomplete="off"></div>
         <div><label>Quantity (single units):</label>
             <input name="quantity" type="number" min="1" required></div>
         <div><label>Pack Size (units per pack):</label>
@@ -259,7 +259,7 @@ moves, so one wrong line never leaves half the invoice on the shelf.</p>
         <tbody>
         {% for r in rows %}
         <tr class="{% if r.problem and not r.guessed %}up-bad{% elif r.guessed %}up-guess{% endif %}" data-row>
-            <td><input name="med__{{ loop.index0 }}" value="{{ r.name }}" list="med_suggestions"
+            <td><input name="med__{{ loop.index0 }}" value="{{ r.name }}" list="med_suggestions" data-stock="in"
                        autocomplete="off" style="width:16em;">
                 <input type="hidden" name="raw__{{ loop.index0 }}" value="{{ r.raw }}">
                 {% if r.raw and r.raw != r.name %}<br><small>sheet: {{ r.raw }}</small>{% endif %}
@@ -375,6 +375,8 @@ deliveries can be open at the same time.</p>
 </form>
 
 <h2>Deliveries ({{ deliveries|length }})</h2>
+<p style="font-size:13px;">Invoices named differently from our list? <a href="{{ url_for('supplier_lists') }}">Supplier
+product lists</a>: load a supplier's whole list, matched to our items, once.</p>
 <div class="table-scroll"><table>
     <thead>
         <tr><th>Reference</th><th>Supplier</th><th>Order</th><th>Order Total</th>

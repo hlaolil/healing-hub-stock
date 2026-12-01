@@ -27,6 +27,12 @@
 .st-downloads { font-size: 13px; margin: -4px 0 12px; }
 .st-downloads ul { list-style: none; padding: 0; margin: 6px 0; display: flex; flex-wrap: wrap; gap: 6px 14px; }
 .st-n { color: #4A635A; }
+.st-scope { margin: 4px 0 6px; }
+.st-scope-row { display: flex; gap: 8px; align-items: center; font-weight: normal; margin: 2px 0; }
+.st-scope-row input { width: auto; margin: 0; }
+.st-scope-name { min-width: 10em; font-weight: bold; }
+.st-scope-last { font-size: 12px; color: #555; }
+.st-loc { font-size: 11px; color: #555; border: 1px solid #bbb; border-radius: 6px; padding: 0 4px; }
 .st-csv { font-size: 11px; border: 1px solid #2A7D56; border-radius: 8px; padding: 0 5px; margin-left: 3px; text-decoration: none; }
 .st-groups { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
 #st_sheet_form .st-groups button { padding: 5px 11px; font-size: 13px; margin: 0; width: auto;
@@ -61,6 +67,17 @@ you like in one sitting, come back later, and carry on where you left off.
 Each item's balance is corrected the moment you record its count.</p>
 <form method="POST" action="{{ url_for('stock_take') }}">
     <input type="hidden" name="action" value="open">
+    <input type="hidden" name="groups_shown" value="1">
+    <label>What to count:</label>
+    <div class="st-scope">
+    {% for g, label in count_groups|default([]) %}
+        {% set last = (group_last|default({})).get(g) %}
+        <label class="st-scope-row"><input type="checkbox" name="groups" value="{{ g }}" checked>
+            <span class="st-scope-name">{{ label }}</span>
+            <span class="st-scope-last">{% if not last %}never counted{% elif last.open %}being counted in {{ last.reference }}{% else %}last counted {{ last.when.strftime('%d %b %Y') }} ({{ last.days }} day{{ '' if last.days == 1 else 's' }} ago, {{ last.reference }}){% endif %}</span></label>
+    {% endfor %}
+    </div>
+    <small>Untick groups to count only some of them this time, e.g. controlled drugs every month and the rest less often.</small>
     <label>Description (optional):</label>
     <input name="note" type="text" placeholder="e.g. Quarterly count, August 2026">
     <input type="submit" value="Open New Stock Take">
@@ -70,7 +87,7 @@ Each item's balance is corrected the moment you record its count.</p>
 <div class="table-scroll"><table>
     <thead>
         <tr><th>Reference</th><th>Description</th><th>Status</th><th>Opened</th><th>Opened By</th>
-            <th>Items Counted</th><th>Discrepancies</th><th>Closed</th><th>Actions</th></tr>
+            <th>Groups</th><th>Items Counted</th><th>Discrepancies</th><th>Closed</th><th>Actions</th></tr>
     </thead>
     <tbody>
     {% for s in sessions %}
@@ -80,6 +97,7 @@ Each item's balance is corrected the moment you record its count.</p>
             <td>{{ s.status|upper }}</td>
             <td>{{ s.started_at.strftime('%Y-%m-%d %H:%M') }}</td>
             <td>{{ s.started_by }}</td>
+            <td>{{ s.scope }}</td>
             <td>{{ s.counted_lines }}</td>
             <td>{{ s.discrepancy_lines }}</td>
             <td>{% if s.closed_at %}{{ s.closed_at.strftime('%Y-%m-%d %H:%M') }}{% else %}-{% endif %}</td>
@@ -88,7 +106,7 @@ Each item's balance is corrected the moment you record its count.</p>
             </td>
         </tr>
     {% else %}
-        <tr><td colspan="9">No stock takes yet.</td></tr>
+        <tr><td colspan="10">No stock takes yet.</td></tr>
     {% endfor %}
     </tbody>
 </table></div>
@@ -96,6 +114,7 @@ Each item's balance is corrected the moment you record its count.</p>
 {% else %}
 <h2>{{ active.reference }}{% if active.note %} — {{ active.note }}{% endif %}</h2>
 <p><strong>Status:</strong> {{ active.status|upper }} &nbsp;|&nbsp;
+   <strong>Counting:</strong> {{ scope_label }} &nbsp;|&nbsp;
    <strong>Opened:</strong> {{ active.started_at.strftime('%Y-%m-%d %H:%M') }} by {{ active.started_by }}
    {% if active.closed_at %}&nbsp;|&nbsp; <strong>Closed:</strong> {{ active.closed_at.strftime('%Y-%m-%d %H:%M') }} by {{ active.closed_by }}{% endif %}
 </p>
@@ -134,13 +153,13 @@ ticking.</p>
     {% for g, label in count_groups if group_counts[g] %}
         <li><a href="{{ url_for('stock_take', stock_take_id=active._id|string, download='sheet', group=g) }}">{{ label }}</a>
             <span class="st-n">{{ group_counts[g] }}</span>
-            <a class="st-csv" href="{{ url_for('stock_take', stock_take_id=active._id|string, download='sheet', group=g, format='csv') }}" title="For the Stock Take phone app">CSV</a></li>
+            <a class="st-csv" href="{{ url_for('stock_take', stock_take_id=active._id|string, download='sheet', group=g, format='csv') }}" title="Plain CSV, e.g. to fill in with Claude chat">CSV</a></li>
     {% endfor %}
         <li><a href="{{ url_for('stock_take', stock_take_id=active._id|string, download='sheet') }}">Everything on one sheet</a>
             <span class="st-n">{{ sheet|length }}</span>
-            <a class="st-csv" href="{{ url_for('stock_take', stock_take_id=active._id|string, download='sheet', format='csv') }}" title="For the Stock Take phone app">CSV</a></li>
+            <a class="st-csv" href="{{ url_for('stock_take', stock_take_id=active._id|string, download='sheet', format='csv') }}" title="Plain CSV, e.g. to fill in with Claude chat">CSV</a></li>
     </ul>
-    <small><strong>CSV</strong> is for the Stock Take phone app: open it there, count, and upload the file it gives back here.
+    <small><strong>CSV</strong> is the same sheet as plain text, handy for filling in elsewhere (Claude chat, say) and uploading back here.
     Upload each one when it is counted. The uploads add up, so you can post them together or one at a time.</small>
 </div>
 {% if upload_draft %}
@@ -190,7 +209,7 @@ ticking.</p>
         <tbody>
         {% for m in sheet %}
             <tr data-group="{{ m.group }}"{% if m.pre %} class="close-to-expire" title="filled from the uploaded sheet"{% endif %}>
-                <td>{{ m.name }}<input type="hidden" name="med__{{ loop.index0 }}" value="{{ m.name }}"></td>
+                <td>{{ m.name }}{% if m.location %} <span class="st-loc">{{ m.location }}</span>{% endif %}<input type="hidden" name="med__{{ loop.index0 }}" value="{{ m.name }}"></td>
                 <td class="st-system">{{ m.balance }}</td>
                 <td class="st-agree"><input name="agree__{{ loop.index0 }}" type="checkbox"
                            aria-label="{{ m.name }} matches the system"></td>

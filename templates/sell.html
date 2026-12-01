@@ -21,6 +21,7 @@
 {% if message %}<p class="message {{ message_class or 'error' }}">{{ message }}</p>{% endif %}
 
 <form method="POST" action="{{ url_for('sell') }}" id="pos-form" autocomplete="off">
+    <input type="hidden" name="submission_key" value="{{ submission_key or '' }}">
 <div class="pos-grid">
     <div>
         <h2>Basket</h2>

@@ -28,6 +28,12 @@ balance, run a stock take and enter the physical count.</p>
                    placeholder="e.g. MED-0042 or the official code" style="text-transform:uppercase;">
             <small>Stays with the item if the name changes. Type over it to use an official code.</small>
         </div>
+        <div>
+            <label>Shelf Location (optional):</label>
+            <input name="location" value="{{ med_data.get('location') or '' if med_data else '' }}" maxlength="30"
+                   placeholder="e.g. B3" style="text-transform:uppercase;">
+            <small>The stock take count sheet lists items in shelf order.</small>
+        </div>
         {# FIX (Data integrity): the Balance field used to live here, and writing to
    it changed stock with NO transaction behind it — the one remaining way to
    move stock without a trace, which is exactly what the stock take, the
