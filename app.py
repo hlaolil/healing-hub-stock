@@ -9558,9 +9558,13 @@ except ValueError:
     UPLOAD_WARN_DAYS = 3
 SYNC_HASHES = 'sync_hashes'        # the shop's own bookkeeping: never copied
 SYNC_CONTROL = 'sync_control'      # who is in charge, kept separately on each side
-NOT_COPIED = {SYNC_HASHES, SYNC_CONTROL}
+# form_submissions: a sale form's one-time key, only for that copy's own
+# tills and gone after two days.
+NOT_COPIED = {SYNC_HASHES, SYNC_CONTROL, 'form_submissions'}
 # Records here are only ever added, so a sync fetches just the new ones.
-APPEND_ONLY = {'audit_log', 'error_logs', 'app_warnings', 'sync_log'}
+# (Not app_warnings: a "not found" warning is marked resolved, or unmarked,
+# after it is written, and both copies must agree on its count.)
+APPEND_ONLY = {'audit_log', 'error_logs', 'sync_log'}
 UPLOAD_BATCH = 500
 REFILL_LIST_AHEAD_DAYS = 7         # show patients due within the next week
 REFILL_LIST_BACK_DAYS = 60         # and those up to two months late
