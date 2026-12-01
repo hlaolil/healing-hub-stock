@@ -375,6 +375,8 @@ deliveries can be open at the same time.</p>
 </form>
 
 <h2>Deliveries ({{ deliveries|length }})</h2>
+<p style="font-size:13px;">Invoices named differently from our list? <a href="{{ url_for('supplier_lists') }}">Supplier
+product lists</a>: load a supplier's whole list, matched to our items, once.</p>
 <div class="table-scroll"><table>
     <thead>
         <tr><th>Reference</th><th>Supplier</th><th>Order</th><th>Order Total</th>
