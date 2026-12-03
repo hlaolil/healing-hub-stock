@@ -3,6 +3,11 @@
 {% block heading %}Receiving{% endblock %}
 {% block page_styles %}
 <style>
+  /* A received line whose batch or expiry is still to come. */
+  .details-due { display: inline-block; font-size: 11px; color: #856404; background: #fff3cd;
+                 border-radius: 6px; padding: 0 5px; margin-left: 4px; }
+  .up-later { color: #856404; }
+  .up-already { color: #1d4ed8; font-weight: bold; }
   .draft-note { font-size: 12px; color: #24533A; background: #E3EFE8;
                 border-radius: 4px; padding: 4px 8px; margin-top: 4px;
                 display: none; }
@@ -71,9 +76,9 @@ medication &mdash; change it under Edit Medication.</p>
             <input name="pack_size" type="number" min="1" value="{{ rx_data.pack_size or 1 }}" required></div>
         <div><label>Price per Pack (M):</label>
             <input name="pack_price" type="number" step="0.01" min="0" value="{{ '%.2f'|format(rx_data.pack_price or 0) }}" required></div>
-        <div><label>Batch:</label><input name="batch" value="{{ rx_data.batch }}" required></div>
+        <div><label>Batch (can come later):</label><input name="batch" value="{{ rx_data.batch }}"></div>
         <div><label>Expiry Date:</label>
-            <input name="expiry_date" type="date" value="{{ rx_data.expiry_date }}" required></div>
+            <input name="expiry_date" type="date" value="{{ rx_data.expiry_date }}"></div>
         {% if not line_delivery %}
         {# A line from before deliveries keeps these on itself. #}
         <div><label>Stock Receiver:</label>
@@ -209,8 +214,8 @@ priced singly, leave pack size as 1.</p>
             <input name="pack_size" type="number" min="1" value="1" required></div>
         <div><label>Price per Pack (M):</label>
             <input name="pack_price" type="number" step="0.01" min="0" required></div>
-        <div><label>Batch:</label><input name="batch" required></div>
-        <div><label>Expiry Date:</label><input name="expiry_date" type="date" required></div>
+        <div><label>Batch (can come later):</label><input name="batch"></div>
+        <div><label>Expiry Date (can come later):</label><input name="expiry_date" type="date"></div>
         {# The draft note belongs HERE, beside the line being typed — not on the
            Start a Delivery form, where it was and where the user typing a line
            would never see it. #}
@@ -244,7 +249,12 @@ priced singly, leave pack size as 1.</p>
 {% set rows = upload_draft.rows %}
 <div class="up-review" id="upload-review">
 <h3>Uploaded Lines &mdash; check, then add</h3>
-<p style="font-size:13px;">Read from &ldquo;{{ upload_draft.meta.sheet }}&rdquo;. Nothing is on the
+{% if upload_draft.meta.posted %}
+<p class="message partial">{{ upload_draft.meta.posted }} line(s) from this upload are already added.
+The {{ rows|length }} below were left unticked and are still waiting: tick them when ready and
+press Add These Lines, or Discard Upload when they are not wanted.</p>
+{% endif %}
+<p style="font-size:13px;">Read from &ldquo;{{ upload_draft.meta.sheet }}&rdquo;. Nothing below is on the
 shelf yet. Correct anything below &mdash; especially the rows in <span style="background:#fff5f5;">red</span>
 (something missing) and <span style="background:#fffbea;">yellow</span> (a name the app matched but
 wants you to confirm). Untick a row to leave it out. Every ticked line is checked before any stock
@@ -263,7 +273,10 @@ moves, so one wrong line never leaves half the invoice on the shelf.</p>
                        autocomplete="off" style="width:16em;">
                 <input type="hidden" name="raw__{{ loop.index0 }}" value="{{ r.raw }}">
                 {% if r.raw and r.raw != r.name %}<br><small>sheet: {{ r.raw }}</small>{% endif %}
-                {% if r.problem %}<span class="up-why">{{ r.problem }}</span>{% endif %}</td>
+                {% if r.problem %}<span class="up-why">{{ r.problem }}</span>{% endif %}
+                {% if r.note %}<br><small class="up-later">{{ r.note }}</small>{% endif %}
+                {% if r.already %}<br><small class="up-already">already received on this delivery &mdash;
+                    unticked so it is not received twice; tick it only if this is a second, separate line</small>{% endif %}</td>
             <td><input type="checkbox" class="up-inc" name="inc__{{ loop.index0 }}" value="1"
                        {% if r.include is not defined or r.include %}{% if r.matched or r.include %}checked{% endif %}{% endif %}></td>
             <td><input name="units__{{ loop.index0 }}" value="{{ r.units }}" type="number" min="1" step="1" style="width:6em;" data-units></td>
@@ -320,6 +333,25 @@ moves, so one wrong line never leaves half the invoice on the shelf.</p>
 </form>
 {% endif %}
 
+{% if details_waiting %}
+<h3 id="details">Waiting for batch and expiry ({{ details_waiting|length }})</h3>
+<p class="message partial">These lines are received and on the shelf, but their batch or
+expiry date is still to come: {{ details_waiting|map(attribute='med_name')|join(', ') }}.
+Upload the sheet that has them &mdash; the invoice with its batches and expiry
+dates, or any sheet with the item, batch and expiry &mdash; and each line is filled
+in from its item's row. Two batches for one item are both kept, with the earlier
+expiry. Quantities and prices on the sheet are not read again.</p>
+<form method="POST" action="{{ url_for('receive') }}" enctype="multipart/form-data" class="receive-form">
+    <input type="hidden" name="action" value="upload_details">
+    <input type="hidden" name="delivery_id" value="{{ delivery._id|string }}">
+    <div class="common-section">
+        <div><label>Sheet with batches and expiry dates:</label>
+            <input type="file" name="sheet" accept=".csv,.xlsx,.xls" required></div>
+    </div>
+    <div class="form-buttons"><input type="submit" value="Upload Batches and Expiry Dates"></div>
+</form>
+{% endif %}
+
 <h3>Lines Captured ({{ delivery_lines|length }})</h3>
 <div class="table-scroll"><table>
     <thead><tr><th>Medication</th><th>Units</th><th>Pack Size</th><th>Packs</th>
@@ -336,7 +368,8 @@ moves, so one wrong line never leaves half the invoice on the shelf.</p>
             <td>{% if l.get('pack_price') is not none %}M{{ "%.2f"|format(l.get('pack_price')) }}{% else %}&ndash;{% endif %}</td>
             <td>M{{ "%.4f"|format(l.price) }}</td>
             <td>M{{ "%.2f"|format(l.get('line_value') if l.get('line_value') is not none else l.quantity * l.price) }}</td>
-            <td>{{ l.batch }}</td><td>{{ l.expiry_date }}</td>
+            <td>{{ l.batch or '' }}{% if 'batch' in (l.details_pending or []) %}<span class="details-due">to come</span>{% endif %}</td>
+            <td>{{ l.expiry_date or '' }}{% if 'expiry' in (l.details_pending or []) %}<span class="details-due">to come</span>{% endif %}</td>
             <td>{{ l.timestamp.strftime('%Y-%m-%d %H:%M') }}</td>
         </tr>
     {% else %}
@@ -373,6 +406,23 @@ deliveries can be open at the same time.</p>
     </div>
     <div class="form-buttons"><input type="submit" value="Open Delivery"></div>
 </form>
+
+{% if details_by_delivery %}
+<h2 id="details">Waiting for batch and expiry ({{ details_by_delivery|sum(attribute='n') }})</h2>
+<p style="font-size:13px;">Received and on the shelf, with the batch or expiry still to come.
+Open the delivery and upload the sheet that has them.</p>
+<div class="table-scroll"><table>
+    <thead><tr><th>Delivery</th><th>Supplier</th><th>Invoice</th><th>Lines waiting</th></tr></thead>
+    <tbody>
+    {% for w in details_by_delivery %}
+        <tr class="close-to-expire">
+            <td>{% if w.id %}<a href="{{ url_for('receive', delivery_id=w.id, _anchor='details') }}">{{ w.reference }}</a>{% else %}{{ w.reference }}{% endif %}</td>
+            <td>{{ w.supplier }}</td><td>{{ w.invoice }}</td><td>{{ w.n }}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table></div>
+{% endif %}
 
 <h2>Deliveries ({{ deliveries|length }})</h2>
 <p style="font-size:13px;">Invoices named differently from our list? <a href="{{ url_for('supplier_lists') }}">Supplier

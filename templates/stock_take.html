@@ -40,6 +40,8 @@
     box-shadow: none; transition: none; transform: none; opacity: 1; font-weight: 600; }
 #st_sheet_form .st-groups button span { font-weight: 400; opacity: .8; }
 #st_sheet_form .st-groups button.on { background: #2A7D56; color: #fff; }
+#st_sheet .st-batches { font-size: 12px; color: #555; margin-top: 2px; }
+#st_sheet .st-by-batch { color: #0b6b2e; }
 </style>
 <style>
 .st-edited { background: #fff3cd; color: #7a5a00; padding: 0 5px; border-radius: 8px; cursor: help; }
@@ -209,7 +211,9 @@ ticking.</p>
         <tbody>
         {% for m in sheet %}
             <tr data-group="{{ m.group }}"{% if m.pre %} class="close-to-expire" title="filled from the uploaded sheet"{% endif %}>
-                <td>{{ m.name }}{% if m.location %} <span class="st-loc">{{ m.location }}</span>{% endif %}<input type="hidden" name="med__{{ loop.index0 }}" value="{{ m.name }}"></td>
+                <td>{{ m.name }}{% if m.location %} <span class="st-loc">{{ m.location }}</span>{% endif %}<input type="hidden" name="med__{{ loop.index0 }}" value="{{ m.name }}">
+                    {% if m.batches|length > 1 %}<div class="st-batches">{% for b in m.batches %}{{ b.batch or ('batch to come' if b.pending else 'no batch') }} exp {{ b.expiry or '-' }}: {{ b.qty }}{% if not loop.last %}; {% endif %}{% endfor %}</div>{% endif %}
+                    {% if m.pre and m.pre.batch_rows %}<div class="st-batches st-by-batch">counted by batch: {% for b in m.pre.batch_rows %}{{ b.batch or 'no batch' }} exp {{ b.expiry or '-' }}: {{ b.qty }}{% if not loop.last %}; {% endif %}{% endfor %}</div>{% endif %}</td>
                 <td class="st-system">{{ m.balance }}</td>
                 <td class="st-agree"><input name="agree__{{ loop.index0 }}" type="checkbox"
                            aria-label="{{ m.name }} matches the system"></td>

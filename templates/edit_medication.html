@@ -67,6 +67,17 @@ balance, run a stock take and enter the physical count.</p>
             <label>Expiry Date (YYYY-MM-DD):</label>
             <input name="expiry_date" type="date" value="{{ med_data.expiry_date if med_data else '' }}" required>
         </div>
+        {% if med_data %}{% set on_hand = med_data|on_hand_batches %}{% if on_hand %}
+        <div class="batches-on-hand" style="grid-column:1/-1; font-size:13px;">
+            <label>Batches on hand (used earliest expiry first):</label>
+            <table style="width:auto;"><tr><th>Batch</th><th>Expiry</th><th>Quantity</th></tr>
+            {% for b in on_hand %}<tr><td>{{ b.batch or ('to come' if b.pending else '-') }}</td>
+                <td>{{ b.expiry or ('to come' if b.pending else '-') }}</td><td>{{ b.qty }}</td></tr>{% endfor %}
+            </table>
+            <small>The batch and expiry above are the earliest batch's. Changing them corrects that batch;
+                the quantities are put right by a stock take.</small>
+        </div>
+        {% endif %}{% endif %}
         <div>
             <label>Schedule:</label>
             <select name="schedule" required>

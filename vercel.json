@@ -9,7 +9,8 @@
         "includeFiles": [
           "templates/**",
           "audit_logger.py",
-          "error_logger.py"
+          "error_logger.py",
+          "batches.py"
         ]
       }
     }
