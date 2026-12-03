@@ -45,6 +45,7 @@ from markupsafe import escape  # FIX: used to prevent XSS in nav links
 load_dotenv()
 
 from error_logger import init_error_logging, write_app_warning
+import batches as _bt
 from bson import ObjectId
 from bson.errors import InvalidId
 
@@ -406,6 +407,8 @@ def init_db_collections() -> None:
         db['transactions'].create_index([('timestamp', -1)])
         db['transactions'].create_index([('transaction_id', 1)])
         db['transactions'].create_index([('type', 1), ('timestamp', -1)])
+        # Received lines waiting for their batch or expiry (the menu count).
+        db['transactions'].create_index([('type', 1), ('details_pending', 1)])
         db['transactions'].create_index([('med_name', 1)])
         db['medications'].create_index([('name', 1)], unique=True)
         db['medications'].create_index([('code', 1)], unique=True, sparse=True)
@@ -598,6 +601,11 @@ def get_nav_links() -> str:
         # NEW (Stock Take): admin-only physical count page.
         stock_take_link = '<a href="/stock-take">Stock Take</a> | ' if is_admin else ''
         owner_link = '<a href="/owner-reports">Owner Reports</a> | ' if is_admin else ''
+        # Received lines still waiting for their batch or expiry, like the
+        # "not found" count: the number leads to them; uploading clears it.
+        details_due = _details_pending_count()
+        receive_link = (f'<a href="/receive?details=pending">Receiving <strong>({details_due})</strong></a>'
+                        if details_due else '<a href="/receive">Receiving</a>')
         return f"""
         <p class="nav-links"><strong>Navigate:</strong>
             <a href="/sell">Point of Sale</a> |
@@ -605,7 +613,7 @@ def get_nav_links() -> str:
             <a href="/refills">Refill calls</a> |
             <a href="/meeting-log">Medication Errors</a> |
             <a href="/dashboard">Dashboard</a> |
-            <a href="/receive">Receiving</a> |
+            {receive_link} |
             <a href="/write-off">Write-offs</a> |
             <a href="/temperature">Temperature</a> |
             {add_med_link}
@@ -1290,10 +1298,13 @@ def sell() -> ResponseReturnValue:
             if res.modified_count != 1:
                 for n2, q2 in taken:
                     medications.update_one({'name': n2}, {'$inc': {'balance': q2}})
+                    _sync_batches(medications, n2)
                 transactions.delete_many({'transaction_id': sale_id, 'type': 'dispense'})
                 return refuse(f'{name} was sold at another till a moment ago and there '
                               f'is no longer enough. Nothing was sold — check and try again.')
             taken.append((name, qty))
+            # The units come off the batch that expires first.
+            _sync_batches(medications, name)
             cost = med.get('price', 0) or 0
             sell_price = _money(med.get('selling_price'))
             line_total = _money(sell_price * qty)
@@ -1392,6 +1403,7 @@ def write_off() -> ResponseReturnValue:
                 return redirect(url_for('write_off'))
             price = med.get('price', 0) or 0
             medications.update_one({'name': name}, {'$inc': {'balance': -qty}})
+            _sync_batches(medications, name)
             transactions.insert_one({
                 'type': 'damage', 'med_name': name,
                 'quantity': -qty,                    # signed, like expiry
@@ -1579,6 +1591,47 @@ def _unit_price(pack_price: float, pack_size: float | None) -> float:
     return pack_price / pack_size if pack_size else pack_price
 
 
+def _details_missing(batch: Any, expiry_date: Any) -> list[str]:
+    """Which of a received line's batch and expiry are still to come."""
+    return [f for f, v in (('batch', batch), ('expiry', expiry_date)) if not str(v or '').strip()]
+
+
+DETAILS_PENDING: Query = {'type': 'receive', 'details_pending.0': {'$exists': True}}
+
+
+def _details_pending_count() -> int:
+    """Received lines still waiting for their batch or expiry, for the menu."""
+    try:
+        return get_mongo_client()[DB_NAME]['transactions'].count_documents(DETAILS_PENDING)
+    except Exception:
+        return 0
+
+
+def _sync_batches(medications: Collection, name: str,
+                  op: Callable[[list[Doc]], Any] | None = None, moved: float = 0) -> list[Doc] | None:
+    """Keep an item's batches in step with its balance (see batches.py):
+    after every change to a balance, and with op for a change that names a
+    batch - a delivery, a correction, expired stock written off.
+
+    Never lets a failure here undo or block the stock movement itself, which
+    has already been made: the batch split is put right by the next change
+    or the next count, and the failure is logged.
+    """
+    try:
+        return _bt.sync(medications, name, op, moved=moved)
+    except Exception as e:                       # pragma: no cover - logged, not raised
+        write_app_warning('batch_sync_failed', f'Batches of "{name}" were not updated: {e}',
+                          {'med_name': name})
+        return None
+
+
+def _receipt_off(rx: Doc) -> Callable[[list[Doc]], Any]:
+    """Take a receiving line back off the batch it went onto."""
+    pending = str(rx['_id']) if rx.get('details_pending') else None
+    return lambda bl: _bt.take_from(bl, rx.get('batch'), rx.get('expiry_date'),
+                                    rx.get('quantity') or 0, pending=pending)
+
+
 def _write_receive_line(medications: Collection, transactions: Collection, d: Doc,
                         med: Doc, quantity: int, pack_size: int, pack_price: float,
                         batch: str, expiry_date: str, user: str) -> tuple[float, float]:
@@ -1590,15 +1643,22 @@ def _write_receive_line(medications: Collection, transactions: Collection, d: Do
     """
     price = _unit_price(pack_price, pack_size)
     line_value = quantity * pack_price / pack_size
+    # The batch and expiry may come later (they take time to read off the
+    # boxes, and receiving must not wait for them). Until they do, the line is
+    # flagged details_pending.
+    pending = _details_missing(batch, expiry_date)
+    tx_id = ObjectId()
     medications.update_one(
         {'name': med['name']},
         {'$inc': {'balance': quantity},
-         '$set': {'batch': batch, 'price': price, 'expiry_date': expiry_date,
+         '$set': {'price': price,
                   'pack_size': pack_size, 'pack_price': pack_price,
                   'stock_receiver': d['stock_receiver'],
                   'order_number': d['order_number'], 'supplier': d['supplier'],
                   'invoice_number': d['invoice_number']}})
     transactions.insert_one({
+        '_id': tx_id,
+        **({'details_pending': pending} if pending else {}),
         'type': 'receive',
         'med_name': med['name'], 'quantity': quantity, 'batch': batch,
         'price': price, 'pack_size': pack_size, 'pack_price': pack_price,
@@ -1610,6 +1670,14 @@ def _write_receive_line(medications: Collection, transactions: Collection, d: Do
         'delivery_id': str(d['_id']), 'delivery_reference': d['reference'],
         'user': user, 'timestamp': datetime.utcnow(),
     })
+    # The delivery goes on the shelf as its own batch (or onto the same batch
+    # already there). The item's expiry is then its earliest batch on hand.
+    # A line whose batch or expiry is still to come is a batch of its own,
+    # tied to this line, until the details sheet fills it in.
+    _sync_batches(medications, med['name'],
+                  lambda bl: _bt.add(bl, batch, expiry_date, quantity,
+                                     pending=str(tx_id) if pending else None),
+                  moved=quantity)
     return price, line_value
 
 
@@ -1627,21 +1695,12 @@ def _supplier_key(supplier: Any, code: Any) -> str:
     return f'{_supplier_name_key(supplier)}|{c}' if c else ''
 
 
-def _invoice_rows(upload: Any, names: list[str], meds_by_name: dict[str, Doc],
-                  qty_mode: str, supplier: str = '') -> Doc:
-    """An invoice spreadsheet read into delivery lines, for checking.
-
-    Quantity can come as single units, as packs, or as a plain "Qty". A plain
-    Qty is read the way the person said the sheet counts (qty_mode), because
-    on a supplier invoice it is usually packs and on the app's own template it
-    is units. The price per pack is taken as given, or worked out from a unit
-    price or a line total, whichever the sheet has.
-    """
-    table = _find_table(_read_upload(upload),
-                        ['med', 'units', 'packs', 'qty', 'pack_size', 'pack_price',
-                         'unit_price', 'total', 'batch', 'expiry', 'code', 'supplier_code'],
-                        [['med'], ['units', 'packs', 'qty']])
-    cols, match = table['cols'], _med_matcher(names)
+def _invoice_matcher(names: list[str], supplier: str = '') -> Any:
+    """How a supplier sheet's row is put on our item: our code, then the
+    supplier's code already matched to it, then the name as written.
+    Returns match(raw, code_cell, sup_code) -> (name, suggestions, guessed,
+    supplier code)."""
+    match = _med_matcher(names)
     active = set(names)
     by_code: dict[str, str] = {}
     by_supplier_code: dict[str, str] = {}
@@ -1656,27 +1715,72 @@ def _invoice_rows(upload: Any, names: list[str], meds_by_name: dict[str, Doc],
                 by_supplier_code.setdefault(k, m['name'])
     except Exception:
         pass
+
+    def match_row(raw: str, code_cell: str, sup_code: str) -> tuple[str | None, list[str], bool, str]:
+        # A "Code" column is ours when it holds one of our codes (our own
+        # template); otherwise it is the supplier's number for the item.
+        if code_cell and code_cell.upper() not in by_code and not sup_code:
+            sup_code, code_cell = code_cell, ''
+        if code_cell.upper() in by_code:
+            return by_code[code_cell.upper()], [], False, sup_code
+        if _supplier_key(supplier, sup_code) in by_supplier_code:
+            # The supplier's code was matched to our item before: exact.
+            return by_supplier_code[_supplier_key(supplier, sup_code)], [], False, sup_code
+        name, sugg, guessed = match(raw) if raw else (None, [], False)
+        return name, sugg, guessed, sup_code
+    return match_row
+
+
+def _details_rows(upload: Any, names: list[str], supplier: str = '') -> Doc:
+    """The batches and expiry dates from a sheet sent later for a delivery:
+    {our item: [(batch, ISO expiry), ...]}, and the rows that could not be put
+    on an item. The quantity and price are not needed and not read."""
+    table = _find_table(_read_upload(upload), ['med', 'code', 'supplier_code', 'batch', 'expiry'],
+                        [['med', 'code', 'supplier_code'], ['batch', 'expiry']])
+    cols, match_row = table['cols'], _invoice_matcher(names, supplier)
+    found: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    unplaced: list[str] = []
+    for r in table['rows']:
+        raw = str(_cell(r, cols, 'med') or '').strip()
+        code = str(_cell(r, cols, 'code') or '').strip()
+        sup = str(_cell(r, cols, 'supplier_code') or '').strip()
+        if not (raw or code or sup) or _heading_key(raw) in ('total', 'subtotal', 'sub total', 'vat',
+                                                             'grand total', 'total due', 'balance due'):
+            continue
+        name, _sugg, guessed, _sc = match_row(raw, code, sup)
+        batch = ' '.join(str(_cell(r, cols, 'batch') or '').split())
+        exp, _bad = _checklist_date(_cell(r, cols, 'expiry'))
+        if not name or guessed:
+            unplaced.append(raw or code or sup)
+            continue
+        if batch or exp:
+            found[name].append((batch, exp or ''))
+    return {'found': found, 'unplaced': unplaced, 'sheet': table['sheet']}
+
+
+def _invoice_rows(upload: Any, names: list[str], meds_by_name: dict[str, Doc],
+                  qty_mode: str, supplier: str = '') -> Doc:
+    """An invoice spreadsheet read into delivery lines, for checking.
+
+    Quantity can come as single units, as packs, or as a plain "Qty". A plain
+    Qty is read the way the person said the sheet counts (qty_mode), because
+    on a supplier invoice it is usually packs and on the app's own template it
+    is units. The price per pack is taken as given, or worked out from a unit
+    price or a line total, whichever the sheet has.
+    """
+    table = _find_table(_read_upload(upload),
+                        ['med', 'units', 'packs', 'qty', 'pack_size', 'pack_price',
+                         'unit_price', 'total', 'batch', 'expiry', 'code', 'supplier_code'],
+                        [['med'], ['units', 'packs', 'qty']])
+    cols, match_row = table['cols'], _invoice_matcher(names, supplier)
     out: Docs = []
     for r in table['rows']:
         raw = str(_cell(r, cols, 'med') or '').strip()
         if not raw or _heading_key(raw) in ('total', 'subtotal', 'sub total', 'vat',
                                              'grand total', 'total due', 'balance due'):
             continue
-        # A "Code" column is ours when it holds one of our codes (our own
-        # template); otherwise it is the supplier's number for the item.
-        code_cell = str(_cell(r, cols, 'code') or '').strip()
-        sup_code = str(_cell(r, cols, 'supplier_code') or '').strip()
-        if code_cell and code_cell.upper() not in by_code and not sup_code:
-            sup_code, code_cell = code_cell, ''
-        name: str | None
-        sugg: list[str]
-        if code_cell.upper() in by_code:
-            name, sugg, guessed = by_code[code_cell.upper()], [], False
-        elif _supplier_key(supplier, sup_code) in by_supplier_code:
-            # The supplier's code was matched to our item before: exact.
-            name, sugg, guessed = by_supplier_code[_supplier_key(supplier, sup_code)], [], False
-        else:
-            name, sugg, guessed = match(raw)
+        name, sugg, guessed, sup_code = match_row(raw, str(_cell(r, cols, 'code') or '').strip(),
+                                                  str(_cell(r, cols, 'supplier_code') or '').strip())
         med = meds_by_name.get(name or '') or {}
         ps = _cell_num(_cell(r, cols, 'pack_size'))
         pack_size = int(ps) if ps and ps >= 1 else int(med.get('pack_size') or 1)
@@ -1719,18 +1823,18 @@ def _invoice_rows(upload: Any, names: list[str], meds_by_name: dict[str, Doc],
             problems.append('no price')
         if bad_date:
             problems.append(f'expiry {bad_date}')
-        elif not exp:
-            problems.append('no expiry date')
         batch = str(_cell(r, cols, 'batch') or '').strip()
-        if not batch:
-            problems.append('no batch')
+        later = [w for w, v in (('batch', batch), ('expiry', exp)) if not v]
+        # Not a problem: the line is received now and waits for them.
+        note = (f'no {" or ".join(later)} yet: received now, flagged until the sheet with '
+                f'{"it" if len(later) == 1 else "them"} is uploaded') if later and not bad_date else ''
         out.append({'raw': raw, 'name': name or raw, 'matched': bool(name), 'guessed': guessed,
                     'supplier_code': sup_code,
                     'units': '' if units is None else _num(round(units, 4)),
                     'pack_size': pack_size,
                     'pack_price': '' if pp is None else round(pp, 2),
                     'batch': batch, 'expiry': exp or '',
-                    'problem': '; '.join(problems)})
+                    'problem': '; '.join(problems), 'note': note})
     return {'rows': out, 'sheet': table['sheet'], 'cut': table['cut']}
 
 
@@ -2010,8 +2114,12 @@ def receive() -> ResponseReturnValue:
                     quantity    = int(request.form['quantity'])       # single units
                     pack_size   = int(request.form.get('pack_size') or 1)
                     pack_price  = float(request.form['pack_price'])
-                    batch       = request.form['batch'].strip()
-                    expiry_date = request.form['expiry_date']
+                    # Batch and expiry may follow later; the line is then
+                    # flagged until a sheet with them is uploaded.
+                    batch       = ' '.join((request.form.get('batch') or '').split())
+                    expiry_date = (request.form.get('expiry_date') or '').strip()
+                    if expiry_date and not _parse_expiry(expiry_date):
+                        raise ValueError('the expiry date is not a date - leave it blank to add it later')
                     if quantity < 1:
                         raise ValueError('quantity must be at least 1')
                     if pack_size < 1:
@@ -2051,14 +2159,77 @@ def receive() -> ResponseReturnValue:
                     medications, transactions, d, existing_med, quantity, pack_size,
                     pack_price, batch, expiry_date, current_user)
                 packs = quantity / pack_size
+                later = _details_missing(batch, expiry_date)
                 flash(f'{med_name}: {quantity} units received onto {d["reference"]} '
                       f'({packs:g} x pack of {pack_size} at M{pack_price:.2f} = '
-                      f'M{line_value:.2f}; unit price M{price:.4f}).')
+                      f'M{line_value:.2f}; unit price M{price:.4f}).'
+                      + (f' Its {" and ".join(later)} {"is" if len(later) == 1 else "are"} still to come: '
+                         f'the line is flagged until they are uploaded.' if later else ''))
                 # line_added tells the page the line really posted, so the
                 # half-typed draft can be dropped. The page must not try to
                 # work this out by reading its own text.
                 return redirect(url_for('receive', delivery_id=str(d['_id']),
                                         line_added=1))
+
+            if action == 'upload_details':
+                # The batches and expiry dates, sent later for lines already
+                # received. Moves no stock, so a closed delivery takes it too.
+                d = _load_delivery(deliveries, request.form.get('delivery_id'))
+                if not d:
+                    flash('Delivery not found.')
+                    return redirect(url_for('receive'))
+                back = redirect(url_for('receive', delivery_id=str(d['_id']), _anchor='details'))
+                waiting = list(transactions.find({**DETAILS_PENDING, 'delivery_id': str(d['_id'])}))
+                if not waiting:
+                    flash(f"No line on {d['reference']} is waiting for a batch or expiry.")
+                    return back
+                names = [m['name'] for m in medications.find({}, {'_id': 0, 'name': 1})]
+                try:
+                    got = _details_rows(_uploaded('sheet'), names, d.get('supplier') or '')
+                except ValueError as e:
+                    flash(f'The sheet could not be read: {e}.')
+                    return back
+                filled: list[str] = []
+                still: list[str] = []
+                for tx in waiting:
+                    sheet_rows = got['found'].get(tx['med_name']) or []
+                    batches = list(dict.fromkeys(b for b, _ in sheet_rows if b))
+                    expiries = sorted(e for _, e in sheet_rows if e)
+                    # Two batches for one line: both are kept, and the
+                    # earlier expiry, so the stock is never shown as lasting
+                    # longer than its first batch.
+                    new_batch = tx.get('batch') or ', '.join(batches)
+                    new_exp = tx.get('expiry_date') or (expiries[0] if expiries else '')
+                    if new_batch == (tx.get('batch') or '') and new_exp == (tx.get('expiry_date') or ''):
+                        still.append(tx['med_name'])
+                        continue
+                    later = _details_missing(new_batch, new_exp)
+                    transactions.update_one({'_id': tx['_id']}, {
+                        '$set': {'batch': new_batch, 'expiry_date': new_exp,
+                                 'details_added_by': current_user, 'details_added_at': datetime.utcnow(),
+                                 **({'details_pending': later} if later else {})},
+                        **({} if later else {'$unset': {'details_pending': ''}}),
+                        '$push': {'corrections': {'at': datetime.utcnow(), 'by': current_user,
+                                                  'changes': {'batch': {'from': tx.get('batch'), 'to': new_batch},
+                                                              'expiry_date': {'from': tx.get('expiry_date'),
+                                                                              'to': new_exp}},
+                                                  'source': 'details sheet'}}})
+                    # The line's batch on the shelf takes its details; the
+                    # item's expiry is then its earliest batch on hand.
+                    _sync_batches(medications, tx['med_name'],
+                                  lambda bl, t=tx, b=new_batch, e=new_exp:
+                                  _bt.fill_pending(bl, str(t['_id']), b, e))
+                    (still if later else filled).append(tx['med_name'])
+                write_audit_entry('UPDATE', 'receive', d['reference'],
+                                  f'batch and expiry added from a sheet by {current_user}: '
+                                  f'{len(filled)} line(s) complete'
+                                  + (f'; still waiting: {_brief(still)}' if still else ''))
+                flash(f"{len(filled)} line(s) on {d['reference']} now have their batch and expiry."
+                      + (f" Still waiting: {_brief(still)} - not on the sheet, or the sheet did not "
+                         f"have both." if still else '')
+                      + (f" Not matched to an item: {_brief(got['unplaced'])}." if got['unplaced'] else ''),
+                      'success' if not still else 'partial')
+                return back
 
             if action in ('upload_lines', 'lines_bulk', 'discard_upload'):
                 d = _load_delivery(deliveries, request.form.get('delivery_id'))
@@ -2088,13 +2259,34 @@ def receive() -> ResponseReturnValue:
                     if not found['rows']:
                         flash('The sheet has headings but no lines under them.')
                         return back
+                    # The same sheet uploaded again after some of it was
+                    # posted: a line already received on this delivery (same
+                    # item, same units) comes up unticked and says so, so it
+                    # is not received twice by accident.
+                    already: dict[tuple[str, int], int] = defaultdict(int)
+                    for l in transactions.find({'type': 'receive', 'delivery_id': str(d['_id'])},
+                                               {'med_name': 1, 'quantity': 1}):
+                        already[(l['med_name'], int(l.get('quantity') or 0))] += 1
+                    repeats = 0
+                    for r in found['rows']:
+                        try:
+                            key = (r['name'], int(float(r['units'])))
+                        except (TypeError, ValueError):
+                            continue
+                        if r.get('matched') and already.get(key):
+                            already[key] -= 1
+                            r['include'] = False
+                            r['already'] = True
+                            repeats += 1
                     _draft_put(db, login, 'receive', str(d['_id']), found['rows'],
                                {'sheet': found['sheet'], 'mode': mode})
-                    flagged = sum(1 for r in found['rows'] if r['problem'])
+                    flagged = sum(1 for r in found['rows'] if r['problem'] and not r.get('already'))
                     flash(f"Read {len(found['rows'])} line(s) from \"{found['sheet']}\". "
                           f"Nothing has been added yet - check the lines below"
                           + (f' ({flagged} need attention)' if flagged else '')
                           + ', then press Add These Lines.'
+                          + (f' {repeats} line(s) were already received on this delivery: they are '
+                             f'unticked and marked, so they are not received twice.' if repeats else '')
                           + (' Only the first 2000 rows were read.' if found['cut'] else ''))
                     return back
 
@@ -2144,11 +2336,11 @@ def receive() -> ResponseReturnValue:
                     if not med:
                         problems.append(f'{label}: not on the medication list')
                         continue
-                    if not r['batch']:
-                        problems.append(f'{label}: enter the batch')
-                        continue
-                    if not _parse_expiry(r['expiry']):
-                        problems.append(f'{label}: enter a valid expiry date')
+                    # A missing batch or expiry does not hold the line up: it
+                    # is received now and flagged until they are uploaded.
+                    if r['expiry'] and not _parse_expiry(r['expiry']):
+                        problems.append(f'{label}: the expiry date is not a date - leave it blank '
+                                        f'to add it later')
                         continue
                     plan.append((med, qty, ps, pp, r['batch'], r['expiry']))
                     if r.get('raw'):
@@ -2175,12 +2367,35 @@ def receive() -> ResponseReturnValue:
                 remembered = _remember_supplier_names(medications, learned, d['reference'])
                 remembered += _remember_supplier_codes(medications, d.get('supplier') or '',
                                                        learned_codes, d['reference'])
-                _draft_drop(db, login, 'receive', str(d['_id']))
+                # The lines left unticked stay waiting, with any corrections
+                # made on the page, to be posted later. The upload is cleared
+                # only when nothing is left (or it is discarded).
+                draft = _draft_get(db, login, 'receive', str(d['_id'])) or {}
+                left: Docs = []
+                for i, r in enumerate(rows):
+                    if r['include']:
+                        continue
+                    kept = dict(was[i]) if i < len(was) else {}
+                    kept.update({k: r[k] for k in ('name', 'raw', 'units', 'pack_size', 'pack_price',
+                                                   'batch', 'expiry')})
+                    kept['include'] = False
+                    left.append(kept)
+                if left:
+                    _draft_put(db, login, 'receive', str(d['_id']), left,
+                               {**(draft.get('meta') or {}),
+                                'posted': int((draft.get('meta') or {}).get('posted') or 0) + len(plan)})
+                else:
+                    _draft_drop(db, login, 'receive', str(d['_id']))
                 write_audit_entry('CREATE', 'receive', d['reference'],
                                   f'{len(plan)} line(s) added from an uploaded invoice by '
                                   f'{current_user}, M{total:.2f}')
+                waiting_n = sum(1 for p_ in plan if _details_missing(p_[4], p_[5]))
                 flash(f'{len(plan)} line(s) added to {d["reference"]} from the upload, '
                       f'worth M{total:.2f}.'
+                      + (f' {len(left)} line(s) left unticked are still waiting below, to post '
+                         f'later.' if left else '')
+                      + (f' {waiting_n} still need their batch or expiry: they are flagged until a '
+                         f'sheet with them is uploaded below.' if waiting_n else '')
                       + (f' {remembered} invoice name(s) or code(s) remembered: the next invoice that'
                          ' uses them is matched to our items by itself.' if remembered else ''))
                 return redirect(url_for('receive', delivery_id=str(d['_id'])))
@@ -2229,7 +2444,23 @@ def receive() -> ResponseReturnValue:
                                           delivery.get('order_number'))
             upload_draft = _draft_get(db, session['user'].get('login'), 'receive',
                                       str(delivery['_id']))
+        # Lines waiting for their batch or expiry: on a delivery, that
+        # delivery's; on the list, which deliveries have them.
+        details_waiting: Docs = []
+        details_by_delivery: Docs = []
+        if delivery:
+            details_waiting = [l for l in delivery_lines if l.get('details_pending')]
         elif not rx_data:
+            counts: dict[str, int] = defaultdict(int)
+            for l in transactions.find(DETAILS_PENDING, {'delivery_id': 1}):
+                counts[l.get('delivery_id') or ''] += 1
+            for did, n in counts.items():
+                dd = _load_delivery(deliveries, did) if did else None
+                details_by_delivery.append({'id': did, 'n': n,
+                                            'reference': dd['reference'] if dd else 'no delivery',
+                                            'supplier': (dd or {}).get('supplier', ''),
+                                            'invoice': (dd or {}).get('invoice_number', '')})
+        if not delivery and not rx_data:
             delivery_rows = list(deliveries.find().sort([('status', 1), ('opened_at', -1)]).limit(200))
             values = _delivery_values(transactions, [str(d['_id']) for d in delivery_rows])
             for d in delivery_rows:
@@ -2252,6 +2483,7 @@ def receive() -> ResponseReturnValue:
             deliveries=delivery_rows, order_summary=order_summary,
             pager=pager, window_defaulted=window_defaulted, unit='receipts',
             upload_draft=upload_draft,
+            details_waiting=details_waiting, details_by_delivery=details_by_delivery,
         )
     except ServerSelectionTimeoutError:
         return render_template(
@@ -3126,6 +3358,15 @@ def edit_medication() -> ResponseReturnValue:
                               'expiry_date': expiry_date, 'schedule': schedule,
                               'location': location, **retail}}
                 )
+                # The batch and expiry shown are the earliest batch's on hand: a
+                # change to them corrects that batch. Unchanged, the batches
+                # are left as they are.
+                if (_bt.clean_batch(batch) != _bt.clean_batch(med.get('batch'))
+                        or _bt.iso(expiry_date) != _bt.iso(med.get('expiry_date'))):
+                    _sync_batches(medications, med_name,
+                                  lambda bl: _bt.relabel_earliest(
+                                      bl, batch if _bt.clean_batch(batch) != _bt.clean_batch(med.get('batch'))
+                                      else None, expiry_date or None))
                 message = 'Medication updated successfully!' + renamed + _price_warning(retail, price)
                 med_data = medications.find_one({'name': med_name})
                 return render_template('edit_medication.html', nav_links=get_nav_links(),
@@ -3453,7 +3694,7 @@ def _count_sheet(medications: Collection, counts_col: Collection,
     in_scope = set(_scope_groups(st))
     sheet_docs = sorted((m for m in medications.find(
         _active(), {'_id': 0, 'name': 1, 'balance': 1, 'code': 1,
-                    'expiry_date': 1, 'batch': 1, 'location': 1,
+                    'expiry_date': 1, 'batch': 1, 'location': 1, 'batches': 1,
                     'category': 1, 'schedule': 1})
         if _count_group(m) in in_scope), key=_shelf_key)
     med_names = [m['name'] for m in sheet_docs]
@@ -3467,9 +3708,32 @@ def _count_sheet(medications: Collection, counts_col: Collection,
               'expiry': _expiry_iso(m.get('expiry_date')),
               'batch': (m.get('batch') or '').strip(),
               'location': (m.get('location') or '').strip(),
-              'group': _count_group(m)}
+              'group': _count_group(m),
+              # The batches on hand, earliest first. An item with more than
+              # one has a row per batch on the downloaded sheet.
+              'batches': _sheet_batches(m)}
              for m in sheet_docs if m['name'] not in done]
     return med_names, uncounted, sheet
+
+
+def _sheet_batches(med: Doc) -> list[Doc]:
+    """An item's batches on hand, earliest expiry first, for the count sheet."""
+    return [{'batch': b.get('batch') or '', 'expiry': b.get('expiry') or '',
+             'qty': b.get('qty'), 'pending': bool(b.get('pending'))}
+            for b in sorted(_bt.live(_bt.batches_of(med)),
+                            key=lambda b: (_bt.parse_expiry(b.get('expiry')) or date.max))]
+
+
+app.jinja_env.filters['on_hand_batches'] = _sheet_batches
+
+
+def _sheet_lines(row: Doc) -> list[Doc]:
+    """The lines one item takes on the downloaded count sheet: one per batch
+    when it has more than one on hand, otherwise one."""
+    if len(row.get('batches') or []) > 1:
+        return [{'balance': b['qty'], 'expiry': b['expiry'], 'batch': b['batch']}
+                for b in row['batches']]
+    return [{'balance': row['balance'], 'expiry': row['expiry'], 'batch': row['batch']}]
 
 
 COUNT_UPLOAD_COLUMNS = ['med', 'code', 'counted', 'qty', 'expiry', 'batch', 'note', 'location']
@@ -3487,7 +3751,7 @@ def _read_count_rows(medications: Collection, st: Doc, table: Doc) -> Doc:
     cols = table['cols']
     active_meds = list(medications.find(_active(), {
         '_id': 0, 'name': 1, 'code': 1, 'expiry_date': 1, 'batch': 1, 'location': 1,
-        'category': 1, 'schedule': 1}))
+        'category': 1, 'schedule': 1, 'balance': 1, 'batches': 1}))
     meds_by_name = {m['name']: m for m in active_meds}
     match = _med_matcher([m['name'] for m in active_meds])
     # The downloaded sheet carries each item's code. A code is the surest
@@ -3495,8 +3759,10 @@ def _read_count_rows(medications: Collection, st: Doc, table: Doc) -> Doc:
     # printed - so it is tried first.
     by_code = {m['code']: m['name'] for m in active_meds if m.get('code')}
     in_scope = set(_scope_groups(st))
-    filled: dict[str, Doc] = {}
     unknown, guesses, bad, outside = [], [], [], []
+    # Every row read first, by item: an item with several batches comes back
+    # as several rows, one per batch.
+    by_item: dict[str, list[Doc]] = {}
     for r in table['rows']:
         raw = str(_cell(r, cols, 'med') or '').strip()
         code_cell = _clean_code(_cell(r, cols, 'code'))
@@ -3514,7 +3780,7 @@ def _read_count_rows(medications: Collection, st: Doc, table: Doc) -> Doc:
         if _count_group(on_file) not in in_scope:
             outside.append(name)
             continue
-        if guessed:
+        if guessed and name not in by_item:
             guesses.append(f'"{raw}" as {name}')
         cv = _cell_num(_cell(r, cols, 'counted'))
         if cv is None:
@@ -3531,20 +3797,45 @@ def _read_count_rows(medications: Collection, st: Doc, table: Doc) -> Doc:
         note = str(_cell(r, cols, 'note') or '').strip()
         if note.lower() in UPLOAD_BLANKS:
             note = ''
-        # The downloaded sheet carries what is on file; sent back unchanged,
-        # that is not an entry.
-        if exp and exp == _expiry_iso(on_file.get('expiry_date')):
-            exp = None
-        if batch and batch == (on_file.get('batch') or '').strip():
-            batch = ''
         # A blank location leaves what is on file alone.
         loc = _clean_location(_cell(r, cols, 'location')) if 'location' in cols else ''
         if loc == (on_file.get('location') or ''):
             loc = ''
+        by_item.setdefault(name, []).append({'cv': cv, 'exp': exp or '', 'batch': batch, 'note': note,
+                                             'loc': loc, 'guessed': guessed})
+    filled: dict[str, Doc] = {}
+    for name, recs in by_item.items():
+        on_file = meds_by_name.get(name) or {}
+        loc = next((x['loc'] for x in recs if x['loc']), '')
+        notes = '; '.join(dict.fromkeys(x['note'] for x in recs if x['note']))
+        guessed = any(x['guessed'] for x in recs)
+        if len(recs) > 1:
+            # Counted batch by batch. Each counted row sets its batch; a
+            # batch left blank stays as it is on file.
+            rows = [{'batch': x['batch'], 'expiry': x['exp'], 'qty': int(x['cv'])}
+                    for x in recs if x['cv'] is not None]
+            if not rows and not loc:
+                continue
+            entry: Doc = {'counted': '', 'expiry': '', 'batch': '', 'note': notes,
+                          'location': loc, 'guessed': guessed}
+            if rows:
+                trial = _bt.counted(_bt.batches_of(on_file), [dict(x) for x in rows])
+                entry['counted'] = int(sum(_bt._num(b.get('qty')) for b in _bt.live(trial)))
+                entry['batch_rows'] = rows
+            filled[name] = entry
+            continue
+        x = recs[0]
+        exp, batch, cv = x['exp'], x['batch'], x['cv']
+        # The downloaded sheet carries what is on file; sent back unchanged,
+        # that is not an entry.
+        if exp and exp == _expiry_iso(on_file.get('expiry_date')):
+            exp = ''
+        if batch and batch == (on_file.get('batch') or '').strip():
+            batch = ''
         if cv is None and not exp and not batch and not loc:
             continue
         filled[name] = {'counted': '' if cv is None else int(cv),
-                        'expiry': exp or '', 'batch': batch, 'note': note,
+                        'expiry': exp or '', 'batch': batch, 'note': x['note'],
                         'location': loc, 'guessed': guessed}
     return {'filled': filled, 'unknown': unknown, 'guesses': guesses, 'bad': bad,
             'outside': outside}
@@ -3696,6 +3987,7 @@ def edit_loss() -> ResponseReturnValue:
         if delta:
             db['medications'].update_one({'name': med_name},
                                          {'$inc': {'balance': -delta}})
+            _sync_batches(db['medications'], med_name)
         db['transactions'].update_one(
             {'_id': tx['_id']},
             {'$set': {'quantity': -new_qty, 'price': new_price,
@@ -3761,6 +4053,8 @@ def remove_expired() -> ResponseReturnValue:
 
         price = med.get('price', 0) or 0
         db['medications'].update_one({'name': med_name}, {'$inc': {'balance': -quantity}})
+        _sync_batches(db['medications'], med_name,
+                      lambda bl: _bt.consume_expired(bl, quantity, date.today()), moved=-quantity)
         # Its own transaction type: this is stock leaving the shelf, but it is
         # neither consumption nor a counting error, and every report that
         # back-calculates a balance has to unwind it as its own thing.
@@ -3837,6 +4131,9 @@ def remove_expired_bulk() -> ResponseReturnValue:
             price = med.get('price', 0) or 0
             db['medications'].update_one({'name': med_name},
                                          {'$inc': {'balance': -quantity}})
+            _sync_batches(db['medications'], med_name,
+                          lambda bl, q=quantity: _bt.consume_expired(bl, q, date.today()),
+                          moved=-quantity)
             db['transactions'].insert_one({
                 'type': 'expiry_removal',
                 'med_name': med_name,
@@ -3900,6 +4197,10 @@ def correct_expiry() -> ResponseReturnValue:
             return redirect(url_for('reports', report_type=report_type))
         db['medications'].update_one({'name': med_name},
                                      {'$set': {'expiry_date': new_date}})
+        # The date shown is the earliest batch's, so that is the batch it
+        # corrects.
+        _sync_batches(db['medications'], med_name,
+                      lambda bl: _bt.relabel_earliest(bl, None, new_date))
         write_audit_entry('UPDATE', 'medication', med_name,
                           f'expiry date corrected: {old_date} -> {new_date}')
         flash(f'{med_name}: expiry date corrected from {old_date} to {new_date}. '
@@ -4128,6 +4429,13 @@ def reports() -> ResponseReturnValue:
                             med_copy = med.copy()
                             med_copy['balance'] = balance_at_date
                             med_copy['status']  = status
+                            # By batch: what of it has expired (the quantity
+                            # offered for writing off), and the batches on hand.
+                            bl = _bt.batches_of(med)
+                            med_copy['expired_qty'] = _bt._int_if_whole(
+                                min(balance_at_date, _bt.expired_qty(bl, report_date))) or balance_at_date
+                            med_copy['batch_line'] = (_bt.summary_line(bl)
+                                                      if len(_bt.live(bl)) > 1 else '')
                             stock_data.append(med_copy)
 
                         if report_type == 'stock_on_hand':
@@ -7294,6 +7602,7 @@ def stock_take() -> ResponseReturnValue:
                           f"({med.get('balance') or 0} now, {delta:+g}). Check what has gone out since the count.")
                     return redirect(back)
                 medications.update_one({'name': name}, {'$inc': {'balance': delta}})
+                _sync_batches(medications, name)
                 variance = new_count - system_then
                 dtype = classify_variance(variance)
                 # The ledger keeps ONE correction per count, dated when the
@@ -7387,8 +7696,15 @@ def stock_take() -> ResponseReturnValue:
                 on_file = {m['name']: m for m in medications.find(
                     {'name': {'$in': names}},
                     {'_id': 0, 'name': 1, 'expiry_date': 1, 'batch': 1})}
+                # An item counted batch by batch on an uploaded sheet carries
+                # its batch counts in the waiting figures; they go with its
+                # total as long as the total was not changed on the page.
+                draft_rows = {r['name']: r for r in (up or {}).get('rows') or []}
                 for i, name in sorted(by_row.items()):
                     raw = (form.get(f'counted__{i}') or '').strip()
+                    d_row = draft_rows.get(name) or {}
+                    batch_rows = (d_row['batch_rows'] if d_row.get('batch_rows')
+                                  and raw != '' and raw == str(d_row.get('counted')) else None)
                     expiry = (form.get(f'expiry__{i}') or '').strip()
                     batch = (form.get(f'batch__{i}') or '').strip()
                     agree = form.get(f'agree__{i}') == 'on'
@@ -7428,7 +7744,8 @@ def stock_take() -> ResponseReturnValue:
                     outcome = _record_count(
                         medications, transactions, counts_col, st, name, counted,
                         (form.get(f'note__{i}') or '').strip(), current_user,
-                        expiry=expiry or None, batch=batch or None, agree=agree)
+                        expiry=expiry or None, batch=batch or None, agree=agree,
+                        batch_rows=batch_rows)
                     if outcome is None:
                         skipped += 1
                         continue
@@ -7619,10 +7936,11 @@ def stock_take() -> ResponseReturnValue:
                     w.writerow(['Code', 'Medication', 'On system', 'Physical count',
                                 'Expiry date', 'Batch', 'Note', 'Group', 'Location'])
                     for r in rows_out:
-                        exp = _expiry_iso(r['expiry']) if r['expiry'] else ''
-                        w.writerow([r['code'] or '', r['name'], r['balance'], '',
-                                    datetime.strptime(exp, '%Y-%m-%d').strftime('%d/%m/%Y') if exp else '',
-                                    r['batch'] or '', '', labels.get(r['group'], ''), r['location']])
+                        for ln in _sheet_lines(r):
+                            exp = _expiry_iso(ln['expiry']) if ln['expiry'] else ''
+                            w.writerow([r['code'] or '', r['name'], ln['balance'], '',
+                                        datetime.strptime(exp, '%Y-%m-%d').strftime('%d/%m/%Y') if exp else '',
+                                        ln['batch'] or '', '', labels.get(r['group'], ''), r['location']])
                     resp = make_response(out.getvalue().encode('utf-8-sig'))
                     resp.headers['Content-Type'] = 'text/csv; charset=utf-8'
                     resp.headers['Content-Disposition'] = (
@@ -7632,12 +7950,15 @@ def stock_take() -> ResponseReturnValue:
                     f"{active['reference']}-count-sheet{slug}.xlsx", title,
                     ['Code', 'Medication', 'On system', 'Physical count', 'Expiry date', 'Batch', 'Note',
                      'Location'],
-                    [[r['code'] or None, r['name'], r['balance'], None, r['expiry'] or None,
-                      r['batch'] or None, None, r['location'] or None]
-                     for r in rows_out],
+                    [[r['code'] or None, r['name'], ln['balance'], None, ln['expiry'] or None,
+                      ln['batch'] or None, None, r['location'] or None]
+                     for r in rows_out for ln in _sheet_lines(r)],
                     f"{title} for {active['reference']}, {len(rows_out)} item(s) not yet counted.\n"
                     'Physical count: what is on the shelf. Leave it blank for an item you did '
                     'not count - it stays on the sheet.\n'
+                    'An item with more than one batch on hand has a row per batch: count each '
+                    'batch on its own row. A batch found that is not listed: add a row with the '
+                    'item, its batch, expiry and count.\n'
                     'Expiry date and batch: already filled with what is on file; change them '
                     'only where the pack says something different.\n'
                     'Location: the shelf (e.g. B3). Type it where it is missing or wrong; the sheet '
@@ -7746,13 +8067,47 @@ def _record_agreed_many(medications: Collection, counts_col: Collection, st: Doc
     return len(lines), missing
 
 
+def _count_details(bl: list[Doc], batch: str | None, expiry: str | None) -> None:
+    """What an expiry or batch written on a count line does to the batches.
+
+    An expiry is the earliest found on the shelf: batches older than it are
+    not there, and their stock is this one's. Where nothing older was on
+    file, the earliest batch's date was wrong and is corrected. A batch
+    number not on file renames the earliest batch.
+    """
+    if not _bt.live(bl) and (expiry or batch):
+        # Nothing on hand on file: what was counted is the batch found.
+        bl.append({'batch': _bt.clean_batch(batch), 'expiry': _bt.iso(expiry), 'qty': 0,
+                   'emptied': datetime.utcnow()})
+        return
+    if expiry:
+        exp = _bt.iso(expiry)
+        gone = _bt.drop_before(bl, exp)
+        here = [b for b in _bt.live(bl) if b.get('expiry') == exp]
+        if here:
+            if batch and not any(_bt._same_batch(b.get('batch'), batch) for b in here):
+                here[0]['batch'] = _bt.clean_batch(batch)
+            here[0]['qty'] = _bt._int_if_whole(_bt._num(here[0].get('qty')) + gone)
+        elif gone:
+            _bt.add(bl, batch or '', exp, gone)
+        else:
+            _bt.relabel_earliest(bl, batch, exp)
+    elif batch:
+        if not any(_bt._same_batch(b.get('batch'), batch) for b in _bt.live(bl)):
+            _bt.relabel_earliest(bl, batch, None)
+
+
 def _record_count(medications: Collection, transactions: Collection,
                   counts_col: Collection, st: Doc, med_name: str,
                   counted: float | None, note: str, user: str,
                   expiry: str | None = None,
                   batch: str | None = None,
-                  agree: bool = False) -> Doc | None:
+                  agree: bool = False,
+                  batch_rows: list[Doc] | None = None) -> Doc | None:
     """Apply one line of a stock take. None if the medication is unknown.
+
+    batch_rows: the item counted batch by batch ({'batch', 'expiry', 'qty'}),
+    from a sheet with a row per batch; the count is then their total.
 
     The one place a count is recorded. The single-item path and the count
     sheet both come through here, so the sheet cannot drift into being a
@@ -7778,14 +8133,20 @@ def _record_count(medications: Collection, transactions: Collection,
     rather than counted, so the register never claims a number was written
     down when it was ticked.
     """
+    if batch_rows:
+        # Counted batch by batch: the item's total is what the batches now
+        # hold - those counted at their count, any not on the sheet as they
+        # were.
+        on_file = medications.find_one({'name': med_name}, {'balance': 1, 'batches': 1,
+                                                            'batch': 1, 'expiry_date': 1})
+        if on_file is not None:
+            trial = _bt.counted(_bt.batches_of(on_file), batch_rows)
+            counted = _bt._int_if_whole(sum(_bt._num(b.get('qty')) for b in _bt.live(trial)))
+        expiry = batch = None
     updates: Doc = {}
     if counted is not None:
         updates['balance'] = counted
-    if expiry:
-        updates['expiry_date'] = expiry
-    if batch:
-        updates['batch'] = batch
-    if not updates and not agree:
+    if not updates and not agree and not expiry and not batch:
         return None                     # nothing was entered on this line
 
     if updates:
@@ -7802,6 +8163,23 @@ def _record_count(medications: Collection, transactions: Collection,
             f'Medication "{med_name}" not found during stock take {st["reference"]}.',
             {'med_name': med_name, 'stock_take': st['reference']})
         return None
+    # The batches follow the count. A sheet counted batch by batch sets each
+    # batch; an expiry found on the shelf means nothing older is there; a
+    # batch number that is not on file corrects the one shown. Whatever is
+    # still over or under then comes off, or goes onto, the batch in use.
+    moved = (counted - (before.get('balance') or 0)) if 'balance' in updates else 0
+    if batch_rows:
+        after_bl = _sync_batches(medications, med_name,
+                                 lambda bl: bl.__setitem__(slice(None), _bt.counted(bl, batch_rows)),
+                                 moved=moved)
+    elif expiry or batch:
+        after_bl = _sync_batches(medications, med_name,
+                                 lambda bl: _count_details(bl, batch, expiry), moved=moved)
+    else:
+        after_bl = _sync_batches(medications, med_name, moved=moved) if moved else None
+    shown_now = _bt.shown(after_bl) if after_bl is not None else {}
+    updates.update({k: v for k, v in shown_now.items()
+                    if str(v) != str(before.get(k) or '')})
 
     now = datetime.utcnow()
     system_balance = before.get('balance', 0)
@@ -7845,14 +8223,24 @@ def _record_count(medications: Collection, transactions: Collection,
     changes = []
     if expiry:
         line['expiry_before'] = before.get('expiry_date')
-        line['expiry_after'] = expiry
-        if str(before.get('expiry_date') or '') != expiry:
-            changes.append(f"expiry: {before.get('expiry_date') or '(none)'} -> {expiry}")
+        line['expiry_after'] = updates.get('expiry_date', before.get('expiry_date'))
+        line['expiry_counted'] = expiry
+        if 'expiry_date' in updates and str(before.get('expiry_date') or '') != updates['expiry_date']:
+            changes.append(f"expiry: {before.get('expiry_date') or '(none)'} -> {updates['expiry_date']}")
+        elif 'expiry_date' not in updates and _expiry_iso(before.get('expiry_date')) != _expiry_iso(expiry):
+            changes.append(f"expiry counted {expiry}, earlier {before.get('expiry_date')} kept")
+    if batch_rows:
+        line['batch_counts'] = [{'batch': r.get('batch') or '', 'expiry': _bt.iso(r.get('expiry')),
+                                 'qty': r.get('qty')} for r in batch_rows]
+        changes.append('counted by batch: ' + '; '.join(
+            f"{r.get('batch') or 'no batch'} exp {_bt.iso(r.get('expiry')) or '-'}: {r.get('qty')}"
+            for r in batch_rows))
     if batch:
         line['batch_before'] = before.get('batch')
-        line['batch_after'] = batch
-        if str(before.get('batch') or '') != batch:
-            changes.append(f"batch: {before.get('batch') or '(none)'} -> {batch}")
+        line['batch_after'] = updates.get('batch', before.get('batch'))
+        line['batch_counted'] = batch
+        if 'batch' in updates and str(before.get('batch') or '') != updates['batch']:
+            changes.append(f"batch: {before.get('batch') or '(none)'} -> {updates['batch']}")
     counts_col.insert_one(line)
 
     if balance_change:
@@ -8084,6 +8472,7 @@ def void_sale() -> ResponseReturnValue:
         return redirect(url_for('sales'))
     for tx in db['transactions'].find({'transaction_id': sale['transaction_id'], 'type': 'dispense'}):
         db['medications'].update_one({'name': tx['med_name']}, {'$inc': {'balance': tx['quantity']}})
+        _sync_batches(db['medications'], tx['med_name'])
     db['transactions'].delete_many({'transaction_id': sale['transaction_id'], 'type': 'dispense'})
     write_audit_entry('VOID', 'sale', receipt_no,
                       f'voided by {session["user"]["name"]}: {reason}; '
@@ -8194,14 +8583,14 @@ def edit_receive(receive_id: str) -> ResponseReturnValue:
             except ValueError:
                 pack_price = 0.0
                 problems.append('enter the price per pack')
-            batch = (request.form.get('batch') or '').strip()
-            if not batch:
-                problems.append('enter the batch')
+            # Batch and expiry may still be to come; the line stays flagged.
+            batch = ' '.join((request.form.get('batch') or '').split())
             expiry_date = (request.form.get('expiry_date') or '').strip()
-            try:
-                datetime.strptime(expiry_date, '%Y-%m-%d')
-            except ValueError:
-                problems.append('enter a valid expiry date')
+            if expiry_date:
+                try:
+                    datetime.strptime(expiry_date, '%Y-%m-%d')
+                except ValueError:
+                    problems.append('the expiry date is not a date - leave it blank to add it later')
             new_med = medications.find_one({'name': med_name}) if med_name else None
             if not new_med:
                 problems.append(f'"{med_name}" is not on the medication list - choose it '
@@ -8233,14 +8622,25 @@ def edit_receive(receive_id: str) -> ResponseReturnValue:
             else:
                 price = _unit_price(pack_price, pack_size)
                 line_value = quantity * pack_price / pack_size
+                later = _details_missing(batch, expiry_date)
+                # The batches move with the line: what it put on the shelf
+                # comes off the batch it went onto, and the corrected line
+                # goes onto its own batch.
+                put_on = (lambda bl: _bt.add(bl, batch, expiry_date, quantity,
+                                             pending=str(old_rx['_id']) if later else None))
                 if new_med['name'] == old_med_name:
                     medications.update_one({'name': old_med_name},
                                            {'$inc': {'balance': quantity - old_qty}})
+                    _sync_batches(medications, old_med_name,
+                                  lambda bl: (_receipt_off(old_rx)(bl), put_on(bl)),
+                                  moved=quantity - old_qty)
                 else:
                     medications.update_one({'name': old_med_name},
                                            {'$inc': {'balance': -old_qty}})
+                    _sync_batches(medications, old_med_name, _receipt_off(old_rx), moved=-old_qty)
                     medications.update_one({'name': med_name},
                                            {'$inc': {'balance': quantity}})
+                    _sync_batches(medications, med_name, put_on, moved=quantity)
                 # The item's current batch, expiry and price are this line's only
                 # if it is the item's latest receipt; correcting an old line must
                 # not put a finished batch back on file as the current one.
@@ -8249,8 +8649,7 @@ def edit_receive(receive_id: str) -> ResponseReturnValue:
                 if not latest or latest['_id'] == old_rx['_id'] or \
                         (latest.get('timestamp') or datetime.min) <= (old_rx.get('timestamp') or datetime.min):
                     medications.update_one({'name': med_name}, {'$set': {
-                        'batch': batch, 'price': price, 'expiry_date': expiry_date,
-                        'pack_size': pack_size, 'pack_price': pack_price}})
+                        'price': price, 'pack_size': pack_size, 'pack_price': pack_price}})
                 fields: Doc = {'med_name': med_name, 'quantity': quantity, 'batch': batch,
                                'price': price, 'pack_size': pack_size, 'pack_price': pack_price,
                                'line_value': line_value, 'expiry_date': expiry_date,
@@ -8259,7 +8658,9 @@ def edit_receive(receive_id: str) -> ResponseReturnValue:
                            if k not in ('line_value', 'schedule') and old_rx.get(k) != v}
                 transactions.update_one({'_id': old_rx['_id']}, {
                     '$set': {**fields, 'edited_by': current_user,
-                             'edited_at': datetime.utcnow()},
+                             'edited_at': datetime.utcnow(),
+                             **({'details_pending': later} if later else {})},
+                    **({} if later else {'$unset': {'details_pending': ''}}),
                     '$push': {'corrections': {'at': datetime.utcnow(), 'by': current_user,
                                               'changes': changes}}})
                 said = '; '.join(f"{k} {v['from']} -> {v['to']}" for k, v in changes.items()) \
@@ -8320,6 +8721,7 @@ def delete_receive() -> ResponseReturnValue:
             return redirect(url_for('receive'))
 
         medications.update_one({'name': rx['med_name']}, {'$inc': {'balance': -rx['quantity']}})
+        _sync_batches(medications, rx['med_name'], _receipt_off(rx), moved=-rx['quantity'])
         transactions.delete_one({'_id': oid})
         flash('Receive transaction deleted – stock reduced.', 'success')
     except Exception as e:
@@ -8423,9 +8825,23 @@ def _register_csv_response(kind: str, rows: Iterable[Doc]) -> Response:
 # ---------------------------------------------------------------------
 BACKUP_COLLECTIONS = [
     'medications', 'transactions', 'sales', 'counters', 'deliveries',
-    'stock_takes', 'stock_take_counts', 'temperature_logs', 'users',
+    'stock_takes', 'stock_take_counts', 'temperature_logs', 'medication_errors', 'users',
     'audit_log', 'app_warnings', 'error_logs',
 ]
+# Working copies and the sync's own bookkeeping: not records.
+BACKUP_SKIP = {'form_submissions', 'upload_drafts', 'sync_hashes', 'sync_control'}
+
+
+def _backup_names(db: Any) -> list[str]:
+    """Every collection worth keeping: the known ones in their order, then
+    any other the database holds, so a collection added later is never left
+    out of the backup by being missed from the list."""
+    try:
+        present = set(db.list_collection_names())
+    except Exception:
+        present = set()
+    extra = sorted(present - set(BACKUP_COLLECTIONS) - BACKUP_SKIP)
+    return BACKUP_COLLECTIONS + extra
 
 
 def _json_safe(value: Any) -> Any:
@@ -8486,7 +8902,8 @@ def _backup_archive(db: Database, taken_by: str) -> tuple[str, bytes]:
     buf = io.BytesIO()
     counts: dict[str, Any] = {}
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for name in BACKUP_COLLECTIONS:
+        names = _backup_names(db)
+        for name in names:
             lines = []
             try:
                 for doc in db[name].find():
@@ -8494,7 +8911,7 @@ def _backup_archive(db: Database, taken_by: str) -> tuple[str, bytes]:
                                             ensure_ascii=False))
             except Exception as e:
                 # One unreadable collection must not cost the pharmacy the
-                # other fourteen. Say so in the archive rather than failing.
+                # others. Say so in the archive rather than failing.
                 app.logger.warning(f'backup: {name} unavailable: {e}')
                 zf.writestr(f'{name}.FAILED.txt',
                             f'This collection could not be read: {e}\n')
@@ -8505,7 +8922,7 @@ def _backup_archive(db: Database, taken_by: str) -> tuple[str, bytes]:
         when = local_now().strftime('%Y-%m-%d %H:%M')
         width = max((len(n) for n in counts), default=10)
         rows = '\n'.join(f'    {n.ljust(width)}  {counts[n]}'
-                          for n in BACKUP_COLLECTIONS if n in counts)
+                          for n in names if n in counts)
         zf.writestr('README.txt', BACKUP_README.format(
             when=when, who=taken_by, db=DB_NAME, counts=rows))
         zf.writestr('manifest.json', json.dumps({

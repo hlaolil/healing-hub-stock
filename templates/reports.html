@@ -3,6 +3,7 @@
 {% block heading %}Inventory Reports{% endblock %}
 {% block page_styles %}
 <style>
+.batch-line { font-size: 12px; color: #555; margin-top: 2px; }
 tr.oos-band th { background: #e8eef6; text-align: left; color: #1f3b63; }
   .bulk-expiry-bar { background: #fff3cd; border: 1px solid #ffc107;
                      border-radius: 6px; padding: 12px; margin: 10px 0;
@@ -163,7 +164,7 @@ recorded in the audit log.</p>
                 <input type="checkbox" name="sel" value="{{ med.name }}"
                        form="bulk-expiry" checked>
                 <input name="qty__{{ med.name }}" type="number" min="1"
-                       max="{{ med.balance }}" value="{{ med.balance }}"
+                       max="{{ med.balance }}" value="{{ med.expired_qty or med.balance }}"
                        form="bulk-expiry" style="width:5em;"
                        title="Units to write off in the bulk pass">
             </td>
@@ -172,7 +173,7 @@ recorded in the audit log.</p>
             <td>{{ med.balance }}</td>
             {% if report_type == 'out_of_stock_list' %}<td>{{ med.out_since }}</td><td>{{ med.months_out }}</td>{% endif %}
             <td>{{ med.expiry_date }}</td>
-            <td>{{ med.batch }}</td>
+            <td>{{ med.batch }}{% if med.batch_line %}<div class="batch-line">{{ med.batch_line }}</div>{% endif %}</td>
             <td>M{{ "%.2f"|format(med.price) }}</td>
             <td class="action-buttons">
                 {% if is_admin and report_type in ['expired_list', 'near_expired_list'] %}
@@ -187,7 +188,7 @@ recorded in the audit log.</p>
                     <input type="hidden" name="med_name" value="{{ med.name }}">
                     <input type="hidden" name="report_type" value="{{ report_type }}">
                     <input name="quantity" type="number" min="1" max="{{ med.balance }}"
-                           value="{{ med.balance }}" style="width:5em;" required
+                           value="{{ med.expired_qty or med.balance }}" style="width:5em;" required
                            title="Units to remove — defaults to the whole balance, change it if only part of the stock has expired">
                     <input name="reason" type="text" placeholder="Reason / batch" style="width:9em;">
                     <button type="submit" class="delete-btn"
