@@ -620,6 +620,7 @@ def get_nav_links() -> str:
             <a href="/sell">Point of Sale</a> |
             <a href="/sales">Sales</a> |
             <a href="/refills">Refill calls</a> |
+            <a href="/messages">Messages</a> |
             <a href="/meeting-log">Medication Errors</a> |
             <a href="/dashboard">Dashboard</a> |
             {receive_link} |
@@ -1213,6 +1214,12 @@ def sell() -> ResponseReturnValue:
                 return refuse('The reminder email address does not look right.')
             if not rem_email and len(re.sub(r'\D', '', rem_phone)) < 8:
                 return refuse('For a refill reminder, enter the patient\'s email or phone number.')
+        # WhatsApp offers: a separate yes from the customer, never implied by
+        # the refill reminder. The reminder's number is used if no other is given.
+        wants_offers = form.get('offers_opt_in') == 'on'
+        offers_phone = (form.get('offers_phone') or '').strip()[:40] or rem_phone
+        if wants_offers and not wa_number(offers_phone):
+            return refuse('For WhatsApp offers, enter the customer\'s WhatsApp number, e.g. 58123456.')
 
         meds: dict[str, Doc] = {}
         missing, short, unpriced = [], [], []
@@ -1363,6 +1370,8 @@ def sell() -> ResponseReturnValue:
         elif wants_reminder:
             note = (' No refill reminder: nothing in this sale is marked chronic, or it lasts '
                     f'less than {REMINDER_MIN_DAYS} days.')
+        if wants_offers and save_offers_consent(db, customer, offers_phone, current_user, 'till'):
+            note += ' The customer is on the WhatsApp offers list.'
         flash(f'Sale {receipt_no} recorded: M{total:.2f}'
               + (f', change M{change:.2f}' if change else '') + '.' + note, 'success')
         return redirect(url_for('receipt', receipt_no=receipt_no))
@@ -10388,6 +10397,179 @@ def refill_whatsapp() -> ResponseReturnValue:
                            {'$set': {'reminder.whatsapp_at': datetime.utcnow(), 'reminder.whatsapp_by': who}})
     write_audit_entry('UPDATE', 'sale', receipt_no, f'refill reminder sent on WhatsApp by {who}')
     return redirect(wa_link(r.get('phone'), text))
+
+
+# ---------------------------------------------------------------------------
+# Messages: refill reminders and promotions, sent from the pharmacy's own
+# WhatsApp. The app prepares every message; a person opens each one and
+# presses Send. Nothing is sent by itself, nothing needs Meta's approval and
+# nothing is paid for.
+#
+# Offers go only to customers who said yes to them, at the till or to a
+# member of staff: agreeing to refill reminders is not agreeing to offers.
+# Someone who asks to stop is taken off every offer still waiting, and is not
+# included in the next one.
+# ---------------------------------------------------------------------------
+PROMO_FOOTER = ('The Healing Hub Pharmacy, Ha Leqele. '
+                'Reply STOP if you do not want offers from us.')
+PROMO_MAX_CHARS = 700
+
+
+def save_offers_consent(db: Any, name: str, phone: str, who: str, source: str) -> bool:
+    """Record that this customer agreed to WhatsApp offers. False if the number is not usable.
+
+    Agreeing again after asking to stop counts: it is the customer's newer answer.
+    """
+    n = wa_number(phone)
+    if not n:
+        return False
+    now = datetime.utcnow()
+    was = db['customers'].find_one({'phone': n}) or {}
+    db['customers'].update_one({'phone': n}, {
+        '$set': {'name': (name or '').strip()[:80] or was.get('name') or '',
+                 'offers': True, 'offers_since': now, 'offers_by': who, 'offers_source': source},
+        '$unset': {'opted_out_at': '', 'opted_out_by': ''},
+        '$setOnInsert': {'created_at': now}}, upsert=True)
+    if not was.get('offers'):
+        write_audit_entry('UPDATE', 'customer', n, f'agreed to WhatsApp offers ({source}), recorded by {who}')
+    return True
+
+
+def promo_text(body: str, name: str | None) -> str:
+    """One customer's copy of a promotion: their first name in place of {name}."""
+    first = (name or '').strip().split(' ')[0] if (name or '').strip() else ''
+    if '{name}' in body:
+        text = re.sub(r' +([,.!?])', r'\1', body.replace('{name}', first)).replace('  ', ' ')
+    else:
+        text = (f'Dumela {first}, ' if first else 'Dumela, ') + body
+    return text.strip() + '\n\n' + PROMO_FOOTER
+
+
+def offer_customers(db: Any) -> list[Doc]:
+    return list(db['customers'].find({'offers': True}).sort('name', 1))
+
+
+def _promo_views(db: Any) -> list[Doc]:
+    """Open promotions, newest first, with the messages still to send."""
+    out = []
+    for p in db['promotions'].find({'status': 'open'}).sort('created_at', -1):
+        rec = p.get('recipients') or []
+        waiting = [r for r in rec if not r.get('sent_at') and not r.get('stopped')]
+        out.append({'id': str(p['_id']), 'title': p.get('title') or '', 'body': p.get('body') or '',
+                    'created': to_local(p['created_at'], '%d %b %Y %H:%M') if p.get('created_at') else '',
+                    'created_by': p.get('created_by') or '',
+                    'total': len(rec), 'sent': sum(1 for r in rec if r.get('sent_at')),
+                    'stopped': sum(1 for r in rec if r.get('stopped')),
+                    'waiting': waiting,
+                    'sample': promo_text(p.get('body') or '', waiting[0]['name'] if waiting else 'Palesa')})
+    return out
+
+
+@app.route('/messages', methods=['GET', 'POST'])
+@login_required
+def messages() -> ResponseReturnValue:
+    """Everything waiting to go out on WhatsApp, ready to send one by one."""
+    db = get_mongo_client()[DB_NAME]
+    user = session['user']
+    who = user.get('name') or user.get('login')
+    is_admin = user.get('role') == 'admin'
+    if request.method == 'POST':
+        action = request.form.get('action') or ''
+        if action == 'stop':
+            n = wa_number(request.form.get('phone'))
+            if n:
+                db['customers'].update_one({'phone': n}, {
+                    '$set': {'offers': False, 'opted_out_at': datetime.utcnow(), 'opted_out_by': who},
+                    '$setOnInsert': {'name': '', 'created_at': datetime.utcnow()}}, upsert=True)
+                # A number is on a promotion once, so the positional $ is
+                # exactly that customer's message, if it is still unsent.
+                db['promotions'].update_many(
+                    {'status': 'open', 'recipients': {'$elemMatch': {'phone': n, 'sent_at': None}}},
+                    {'$set': {'recipients.$.stopped': True}})
+                write_audit_entry('UPDATE', 'customer', n, f'asked not to get WhatsApp offers, recorded by {who}')
+                flash(f'+{n} will not get offers any more. Any waiting for them were taken off.', 'success')
+            return redirect(url_for('messages'))
+        if not is_admin:
+            flash('Only an admin can prepare promotions or add customers.', 'error')
+            return redirect(url_for('messages'))
+        if action == 'add_customer':
+            if request.form.get('agreed') != 'on':
+                flash('Tick that the customer agreed to receive offers before adding them.', 'error')
+            elif not save_offers_consent(db, request.form.get('name') or '', request.form.get('phone') or '',
+                                         who, 'staff'):
+                flash('That phone number does not look right: enter it as 58123456 or 26658123456.', 'error')
+            else:
+                flash('Customer added to the offers list.', 'success')
+            return redirect(url_for('messages', _anchor='customers'))
+        if action == 'prepare':
+            title = (request.form.get('title') or '').strip()[:80]
+            body = (request.form.get('body') or '').strip()
+            people = offer_customers(db)
+            if not title or not body:
+                flash('Give the promotion a title and write the message.', 'error')
+            elif len(body) > PROMO_MAX_CHARS:
+                flash(f'Keep the message under {PROMO_MAX_CHARS} characters; it is {len(body)}.', 'error')
+            elif not people:
+                flash('Nobody has agreed to offers yet, so there is no one to send this to.', 'error')
+            else:
+                db['promotions'].insert_one({
+                    'title': title, 'body': body, 'status': 'open',
+                    'created_at': datetime.utcnow(), 'created_by': who,
+                    'recipients': [{'phone': c['phone'], 'name': c.get('name') or '',
+                                    'sent_at': None, 'sent_by': None, 'stopped': False}
+                                   for c in people]})
+                write_audit_entry('CREATE', 'promotion', title, f'{len(people)} message(s) prepared by {who}')
+                flash(f'{len(people)} message(s) prepared for "{title}". Nothing has been sent: '
+                      'press Send beside each one.', 'success')
+            return redirect(url_for('messages'))
+        if action == 'close':
+            try:
+                pid = ObjectId(request.form.get('promo_id'))
+            except Exception:
+                return redirect(url_for('messages'))
+            p = db['promotions'].find_one_and_update({'_id': pid, 'status': 'open'},
+                                                     {'$set': {'status': 'closed', 'closed_at': datetime.utcnow(),
+                                                               'closed_by': who}})
+            if p:
+                write_audit_entry('UPDATE', 'promotion', p.get('title') or '', f'closed by {who}')
+                flash(f'"{p.get("title")}" closed. Messages not yet sent will not be sent.', 'success')
+            return redirect(url_for('messages'))
+        return redirect(url_for('messages'))
+
+    message_class, message = _flashed_banner()
+    refills_ready = [r for r in refill_call_list(db, local_now().date())
+                     if r['has_whatsapp'] and not r['messaged']]
+    customers = offer_customers(db)
+    return render_template('messages.html', nav_links=get_nav_links(), message=message,
+                           message_class=message_class, is_admin=is_admin,
+                           refills=refills_ready, promos=_promo_views(db),
+                           customers=customers, max_chars=PROMO_MAX_CHARS, footer=PROMO_FOOTER,
+                           stopped=db['customers'].count_documents({'offers': False}))
+
+
+@app.route('/messages/send', methods=['POST'])
+@login_required
+def promo_send() -> ResponseReturnValue:
+    """Mark one promotion message sent, then open WhatsApp with it."""
+    db = get_mongo_client()[DB_NAME]
+    who = session['user'].get('name') or session['user'].get('login')
+    n = wa_number(request.form.get('phone'))
+    try:
+        pid = ObjectId(request.form.get('promo_id'))
+    except Exception:
+        pid = None
+    p = db['promotions'].find_one({'_id': pid, 'status': 'open'}) if pid and n else None
+    rec = next((r for r in (p or {}).get('recipients') or [] if r['phone'] == n), None)
+    cust = db['customers'].find_one({'phone': n}) if n else None
+    if not p or not rec or rec.get('stopped') or not (cust and cust.get('offers')):
+        flash('That message is no longer waiting: the promotion was closed, or the customer '
+              'asked not to get offers.', 'error')
+        return redirect(url_for('messages'))
+    db['promotions'].update_one({'_id': p['_id'], 'recipients': {'$elemMatch': {'phone': n}}},
+                                {'$set': {'recipients.$.sent_at': datetime.utcnow(),
+                                          'recipients.$.sent_by': who}})
+    write_audit_entry('UPDATE', 'promotion', p.get('title') or '', f'sent to +{n} on WhatsApp by {who}')
+    return redirect(wa_link(n, promo_text(p.get('body') or '', rec.get('name'))))
 
 
 SUPPLIER_LIST_HEADINGS = {

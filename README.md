@@ -176,6 +176,21 @@ fees are needed.
 - **Refill calls** (`/refills`): chronic patients due within a week or up to 60
   days late. **WhatsApp** opens the reminder for that patient and marks it sent.
   The message never names the medicine. Patients without a number are phoned.
+- **Messages** (`/messages`): everything waiting to go out, one **Send** button each.
+  - *Refill reminders* not yet sent.
+  - *Promotions*: an admin writes one message (with `{name}` for the first name)
+    and presses Prepare; the app makes one copy for every customer who agreed to
+    offers, ending with "Reply STOP if you do not want offers from us." Staff then
+    send them one by one, and each is marked sent. **Close** stops the rest.
+  - *Customers who agreed to offers*: added when the cashier ticks **WhatsApp
+    offers** at the till (the customer said yes), or by an admin here. Agreeing to
+    refill reminders is not agreeing to offers.
+  - **Asked to stop** takes a number off every offer still waiting and out of the
+    next one. Ticking yes at the till again puts them back.
+
+Everything is sent from the pharmacy's own WhatsApp, so it is free, but WhatsApp
+can block a personal number that sends many messages to people who do not expect
+them: send offers only to customers who agreed, a few dozen at a time.
 
 Local numbers (8 digits) get Lesotho's code, 266, added.
 

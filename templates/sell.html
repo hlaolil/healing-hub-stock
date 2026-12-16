@@ -99,6 +99,17 @@
             </div>
         </div>
 
+        <div style="margin-top:12px;border-top:1px solid #CFE3D8;padding-top:8px;">
+            <strong>WhatsApp offers</strong>
+            <label style="font-weight:normal;"><input type="checkbox" name="offers_opt_in" id="offers_opt_in"
+                {% if form.get('offers_opt_in') %}checked{% endif %} style="width:auto;">
+                The customer agrees to receive offers from us on WhatsApp</label>
+            <label for="offers_phone">WhatsApp number</label>
+            <input name="offers_phone" id="offers_phone" value="{{ form.get('offers_phone', '') }}"
+                   placeholder="e.g. 58123456">
+            <div class="stock-note">Only tick this if the customer said yes. Left blank, the refill reminder phone is used. They can ask to stop at any time.</div>
+        </div>
+
         <details style="margin-top:12px;" {% if form.get('paper_sale') %}open{% endif %}>
             <summary>Entering a paper receipt? (till was down)</summary>
             <label style="font-weight:normal;"><input type="checkbox" name="paper_sale" id="paper_sale"
