@@ -180,7 +180,8 @@ check('a close spelling is matched and marked for checking',
       rows[1]['name'] == 'Paracetamol tabs, 500 mg' and rows[1]['guessed'])
 check('an unknown strength is flagged with suggestions',
       not rows[2]['matched'] and 'did you mean' in rows[2]['problem'], rows[2]['problem'])
-check('a missing batch is flagged', 'no batch' in rows[3]['problem'])
+check('a missing batch does not hold the line up: it is noted, not a problem',
+      'no batch' in rows[3]['note'] and not rows[3]['problem'], str(rows[3]))
 check('a matched row is ticked, an unmatched one is not',
       'name="inc__0" value="1"\n                       checked' in page or re.search(r'name="inc__0" value="1"\s+checked', page)
       and not re.search(r'name="inc__2" value="1"\s+checked', page))
@@ -203,12 +204,19 @@ def bulk(rows, overrides=None):
 
 
 r = bulk(rows)
-check('one ticked line missing its batch stops them all',
-      txs.count_documents({}) == 0 and 'line 4' in banner(r.data.decode()) and 'batch' in banner(r.data.decode()),
+msg = banner(r.data.decode())
+check('the ticked lines are added, the one missing its batch among them',
+      txs.count_documents({'type': 'receive'}) == 3 and '3 line(s) added' in msg, msg)
+check('and that line is flagged until its batch comes',
+      '1 still need their batch or expiry' in msg
+      and txs.find_one({'med_name': 'Morphine tabs, 10mg'}).get('batch', '') == '', msg)
+left = (db['upload_drafts'].find_one({'kind': 'receive'}) or {}).get('rows') or []
+check('the unticked line stays waiting, to post later',
+      len(left) == 1 and left[0]['raw'] == 'Amoxicillin caps 125 mg' and 'still waiting' in msg,
+      str([x.get('raw') for x in left]))
+r = bulk(left, {0: {'name': 'Amoxicillin caps, 250 mg', 'inc': True}})
+check('corrected, the waiting line is added too', txs.count_documents({'type': 'receive'}) == 4,
       banner(r.data.decode()))
-check('and the review stays, with what was typed', db['upload_drafts'].count_documents({'kind': 'receive'}) == 1)
-r = bulk(rows, {3: {'batch': 'M9'}, 2: {'name': 'Amoxicillin caps, 250 mg', 'inc': True}})
-check('corrected, every ticked line is added', txs.count_documents({'type': 'receive'}) == 4, banner(r.data.decode()))
 check('stock goes onto the right items',
       bal('Amoxicillin caps, 500 mg') == 600 and bal('Paracetamol tabs, 500 mg') == 2500
       and bal('Amoxicillin caps, 250 mg') == 110 and bal('Morphine tabs, 10mg') == 70)
@@ -280,7 +288,7 @@ check('the counted boxes hold the figures',
       and re.search(r'class="st-count"[^>]*\n?[^>]*value="500"', page) is not None)
 check('a changed expiry is filled in', 'value="2029-02-28"' in page)
 check('a close spelling is matched and named for checking',
-      '"Morphine 10mg" as Morphine tabs, 10mg' in msg and 'value="locked cupboard"' in page)
+      '"Morphine 10mg" as Morphine tabs, 10mg' in msg and 'value="locked cupboard"' in page, msg)
 check('an item not on the list is named and left out', 'Ceftriaxone 1g' in msg)
 check('the filled rows are highlighted', page.count('title="filled from the uploaded sheet"') == 3)
 check('rows sent back unchanged from the download are not counted as filled',

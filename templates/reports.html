@@ -555,70 +555,33 @@ across two periods it is counted once, in the earlier one.</p>
    <strong>By:</strong> {{ order_request.raised_by }} &nbsp;|&nbsp;
    <strong>Cover:</strong> {{ order_request.cover_months }} months</p>
 <p style="font-size:13px;">Every item whose stock will not last
-{{ order_request.cover_months }} months at its current AMC. The quantity is
-rounded <strong>up to whole packs</strong>, since that is how the supplier
-sells &mdash; the units column shows what you actually receive, which is
-usually a little more than the shortfall.
+{{ order_request.cover_months }} months at its current AMC, with the quantity
+rounded <strong>up to whole packs</strong>.
 Items with no recorded demand are not included: without an AMC there is
-no basis for a quantity, and guessing one is worse than leaving it to your
-judgement.<br>
+no basis for a quantity.<br>
 Quantities are worked out from <strong>demand</strong>, not consumption: where an
 item ran out, the units that were asked for and could not be supplied are added
-back. Ordering to consumption alone is how a stockout becomes permanent &mdash;
-you dispense less because you have less, so you order less.
+back. Ordering to consumption alone is how a stockout becomes permanent.
 {% if order_request.demand_adjusted %}<strong>{{ order_request.demand_adjusted }}
 item(s) below were adjusted upward this way.</strong>{% endif %}</p>
 
-{% for group in order_request.groups %}
-<h3>{{ group.supplier }} &mdash; {{ group.lines|length }} item(s), M{{ "%.2f"|format(group.total) }}</h3>
+{% if order_request.lines %}
 <div class="table-scroll"><table>
     <thead>
-        <tr><th>Medication</th><th>AMC (consumption)</th><th>Unmet</th>
-            <th>AMC used</th><th>On Hand</th><th>Months Left</th>
-            <th>Shortfall</th><th>Pack Size</th><th>Packs</th><th>Units</th>
-            <th>Price/Pack</th><th>Line Cost</th></tr>
+        <tr><th>Medication</th><th>Pack Size</th><th>Quantity Required (packs)</th></tr>
     </thead>
     <tbody>
-    {% for l in group.lines %}
-        <tr class="{{ l.status }}">
-            <td>{{ l.med_name }}</td><td>{{ l.plain_amc }}</td>
-            <td>{% if l.unmet %}<strong>{{ l.unmet }}</strong>{% else %}0{% endif %}</td>
-            <td>{{ l.amc }}</td><td>{{ l.balance }}</td>
-            <td>{{ l.mos_label }}</td><td>{{ l.shortfall }}</td>
+    {% for l in order_request.lines %}
+        <tr>
+            <td>{{ l.med_name }}</td>
             <td>{% if l.pack_known %}{{ l.pack_size }}{% else %}<strong>not recorded</strong>{% endif %}</td>
-            <td>{{ l.packs }}</td><td>{{ l.units }}</td>
-            <td>{% if l.pack_price %}M{{ "%.2f"|format(l.pack_price) }}{% else %}&ndash;{% endif %}</td>
-            <td>{% if l.pack_price %}M{{ "%.2f"|format(l.line_cost) }}{% else %}&ndash;{% endif %}</td>
+            <td>{{ l.packs }}</td>
         </tr>
     {% endfor %}
     </tbody>
 </table></div>
-{% else %}
-<p class="message success">Nothing needs ordering &mdash; every item with recorded
-consumption has more than {{ order_request.cover_months }} months of stock.</p>
-{% endfor %}
-
-{% if order_request.groups %}
-<h3>Summary</h3>
-<div class="table-scroll"><table>
-    <thead><tr><th>Suppliers</th><th>Items</th><th>Packs</th><th>Estimated Total</th>
-               <th>No price on file</th><th>No pack size on file</th></tr></thead>
-    <tbody>
-        <tr>
-            <td>{{ order_request.groups|length }}</td>
-            <td>{{ order_request.line_count }}</td>
-            <td>{{ order_request.total_packs }}</td>
-            <td>M{{ "%.2f"|format(order_request.grand_total) }}</td>
-            <td>{{ order_request.unpriced }}</td>
-            <td>{{ order_request.unsized }}</td>
-        </tr>
-    </tbody>
-</table></div>
-{% if order_request.unpriced %}
-<p class="message error" style="font-size:13px;">{{ order_request.unpriced }} item(s)
-have no pack price on file, so their cost is not included in the total. They are
-still listed &mdash; the quantity is what matters for the request.</p>
-{% endif %}
+<p style="font-size:13px;"><strong>{{ order_request.line_count }}</strong> item(s),
+<strong>{{ order_request.total_packs }}</strong> pack(s) in total.</p>
 {% if order_request.unsized %}
 <p class="message error" style="font-size:13px;">{{ order_request.unsized }} item(s)
 have no pack size on file, so their quantity is expressed in single units. Check
@@ -626,11 +589,12 @@ these against the supplier's pack before sending &mdash; the pack size is record
 automatically the first time an item is received on a delivery, or you can set it
 now under Edit Medication.</p>
 {% endif %}
-<p style="font-size:13px;">Estimated at the last pack price recorded for each item,
-so treat the total as indicative rather than a quotation.</p>
 <div class="form-buttons">
     <button type="button" onclick="window.print();">Print This Request</button>
 </div>
+{% else %}
+<p class="message success">Nothing needs ordering &mdash; every item with recorded
+consumption has more than {{ order_request.cover_months }} months of stock.</p>
 {% endif %}
 {% elif report_type == 'receive_list' and receive_list %}
 <form method="POST" action="{{ url_for('reports') }}" class="filter-form">
