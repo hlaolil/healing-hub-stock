@@ -3790,7 +3790,9 @@ def _read_count_rows(medications: Collection, st: Doc, table: Doc) -> Doc:
         if _count_group(on_file) not in in_scope:
             outside.append(name)
             continue
-        if guessed and name not in by_item:
+        # Named once per spelling, even when the item's own row is also on
+        # the sheet - a close spelling is always worth a check.
+        if guessed and f'"{raw}" as {name}' not in guesses:
             guesses.append(f'"{raw}" as {name}')
         cv = _cell_num(_cell(r, cols, 'counted'))
         if cv is None:
