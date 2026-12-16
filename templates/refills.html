@@ -21,7 +21,7 @@ Patients without a WhatsApp number need a phone call.</p>
             {% elif r.days_left == 0 %}<strong>due today</strong>
             {% else %}due in {{ r.days_left }} day(s){% endif %}</td>
         <td>{% if r.messaged %}{{ r.messaged }}{% if r.messaged_by %} by {{ r.messaged_by }}{% endif %}{% else %}–{% endif %}</td>
-        <td>{% if r.has_whatsapp %}
+        <td class="action-buttons">{% if r.has_whatsapp %}
             <form method="POST" action="/refills/whatsapp" target="_blank" style="margin:0;"
                   onsubmit="setTimeout(function(){ location.reload(); }, 1500);">
                 <input type="hidden" name="receipt_no" value="{{ r.receipt_no }}">
