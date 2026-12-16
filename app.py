@@ -4947,15 +4947,18 @@ def reports() -> ResponseReturnValue:
                             transactions, {'$gte': window_start, '$lte': window_end},
                             [m['name'] for m in req_meds] if search else None)
 
-                        by_supplier: dict[str, Docs] = {}
-                        unpriced, unsized = 0, 0
+                        # One flat list, alphabetical — not split by supplier.
+                        # The requisition is a single document for whoever
+                        # fills it, and it needs only what to send: the item,
+                        # its pack size and how many packs.
+                        lines: Docs = []
+                        unsized = 0
                         for med in req_meds:
                             name    = med.get('name', '')
                             mvd      = movement.get(name, _ZERO_MOVEMENT)
                             consumed = mvd['dispensed'] + mvd['issued']
                             unmet    = demand.get(name, _ZERO_DEMAND)['shortfall']
-                            plain_amc = consumed / 3.0         # 90 days -> per month
-                            amc      = (consumed + unmet) / 3.0
+                            amc      = (consumed + unmet) / 3.0   # 90 days -> per month
                             if amc <= 0:
                                 continue
                             balance = med.get('balance', 0) or 0
@@ -4965,57 +4968,30 @@ def reports() -> ResponseReturnValue:
                             shortfall = amc * cover_months - balance
                             # An item whose pack size has never been recorded is
                             # NOT the same as one that genuinely comes in singles.
-                            # Treating them alike produced a plausible-looking
-                            # request ("order 300 packs") that a supplier could
-                            # not fill, with nothing on the page to show it was a
-                            # guess. Quantities still fall back to singles, but
-                            # the row says so.
+                            # Quantities fall back to singles, but the row says so.
                             pack_known = med.get('pack_size') is not None
                             pack_size  = med.get('pack_size') or 1
-                            packs     = int(-(-shortfall // pack_size))   # ceiling
-                            units     = packs * pack_size
-                            pack_price = med.get('pack_price')
-                            if pack_price is None:
-                                unpriced += 1
+                            packs      = int(-(-shortfall // pack_size))   # ceiling
                             if not pack_known:
                                 unsized += 1
-                            line_cost = packs * (pack_price or 0)
-                            supplier  = med.get('supplier') or 'Supplier not recorded'
-                            by_supplier.setdefault(supplier, []).append({
-                                'med_name': name, 'amc': round(amc, 1),
-                                'plain_amc': round(plain_amc, 1),
-                                # expressed per month, like the AMC figures it
-                                # sits between — a 90-day total in that row would
-                                # have read as a monthly rate
-                                'unmet': round(unmet / 3.0, 1), 'unmet_units': unmet,
-                                'balance': balance,
-                                'mos_label': 'Out of stock' if balance == 0 else f'{mos:.1f}',
-                                'shortfall': int(round(shortfall)),
+                            lines.append({
+                                'med_name': name,
                                 'pack_size': pack_size, 'pack_known': pack_known,
-                                'packs': packs, 'units': units,
-                                'pack_price': pack_price, 'line_cost': line_cost,
-                                'status': ('expired' if balance == 0 or mos < 1
-                                           else ('close-to-expire' if mos < 2 else 'normal')),
+                                'pack_size_label': pack_size if pack_known else 'not recorded',
+                                'packs': packs, 'unmet_units': unmet,
                             })
+                        lines.sort(key=lambda l: _name_key(l['med_name']))
 
-                        groups = [{'supplier': sup,
-                                   'lines': sorted(lines, key=lambda l: _name_key(l['med_name'])),
-                                   'total': sum(l['line_cost'] for l in lines)}
-                                  for sup, lines in sorted(by_supplier.items(),
-                                                           key=lambda kv: kv[0].lower())]
                         order_request = {
                             'reference': f"REQ-{datetime.utcnow().strftime('%Y%m%d')}-{uuid4().hex[:4].upper()}",
                             'raised_on': datetime.utcnow().strftime('%Y-%m-%d'),
                             'raised_by': session['user']['name'],
                             'cover_months': cover_months,
-                            'groups': groups,
-                            'line_count': sum(len(g['lines']) for g in groups),
-                            'total_packs': sum(l['packs'] for g in groups for l in g['lines']),
-                            'grand_total': sum(g['total'] for g in groups),
-                            'unpriced': unpriced,
+                            'lines': lines,
+                            'line_count': len(lines),
+                            'total_packs': sum(l['packs'] for l in lines),
                             'unsized': unsized,
-                            'demand_adjusted': sum(1 for g in by_supplier.values()
-                                                   for l in g if l['unmet_units']),
+                            'demand_adjusted': sum(1 for l in lines if l['unmet_units']),
                         }
                         report_title = 'Order Request'
 
@@ -5573,11 +5549,8 @@ CSV_REPORTS = {
 }
 
 ORDER_REQUEST_COLUMNS = [
-    ('supplier', 'Supplier'), ('med_name', 'Medication'), ('amc', 'AMC'),
-    ('balance', 'Balance on Hand'), ('mos_label', 'Months of Stock'),
-    ('shortfall', 'Shortfall (units)'), ('pack_size', 'Pack Size'),
-    ('packs', 'Packs to Order'), ('units', 'Units Received'),
-    ('pack_price', 'Price per Pack'), ('line_cost', 'Line Cost'),
+    ('med_name', 'Medication'), ('pack_size_label', 'Pack Size'),
+    ('packs', 'Quantity Required (packs)'),
 ]
 
 
@@ -5616,12 +5589,7 @@ def _report_csv(report_type: str | None, ctx: Doc, is_admin: bool = False) -> tu
         title = 'Inventory Report'
     elif report_type == 'order_request':
         order = ctx.get('order_request') or {}
-        rows = []
-        for group in order.get('groups') or []:
-            for line in group.get('lines') or []:
-                row = dict(line)
-                row['supplier'] = group.get('supplier', '')
-                rows.append(row)
+        rows = order.get('lines') or []
         columns = ORDER_REQUEST_COLUMNS
         title = 'Order Request'
     else:

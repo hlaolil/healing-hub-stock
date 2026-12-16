@@ -183,12 +183,8 @@ body = c.post('/reports', data={'report_type': 'order_request',
                                 'cover_months': '3'}).data.decode()
 l = cells(body, 'Paracetamol, 500 mg')
 print('   order line:', l)
-check('consumption AMC is 100', l[0] == '100.0', l[0])
-check('unmet is shown per month, matching the AMC time base',
-      l[1] == '50.0', l[1])
-check('the AMC used is 150, not 100', l[2] == '150.0', l[2])
 check('it orders 5 packs (3 x 150 = 450) not 3',
-      l[7] == '5', f'{l[7]} (row {l})')
+      l[1] == '5', str(l))
 check('the adjustment is disclosed', 'item(s) below were adjusted upward' in body)
 check('the death-spiral reasoning is stated',
       'how a stockout becomes permanent' in body)

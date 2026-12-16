@@ -169,38 +169,33 @@ def line(body, name):
             for x in _re.findall(r'<td>(.*?)</td>', mm.group(1), _re.S)] if mm else []
 
 
-# columns after name: AMC(consumption), unmet/month, AMC used, on hand,
-# months left, shortfall, pack size, packs, units, price/pack, line cost
+# columns after name: pack size, quantity required (packs)
 l = line(body, 'Paracetamol, 500 mg')
 print('   paracetamol line:', l)
-check('AMC is 100', l[0] == '100.0', l[0])
-check('on hand 50', l[3] == '50', l[3])
-check('months left 0.5', l[4] == '0.5', l[4])
-check('shortfall is 3 months cover minus stock (250)', l[5] == '250', l[5])
-check('rounded UP to whole packs (3 packs of 100)', l[7] == '3', l[7])
-check('units ordered is packs x pack size (300)', l[8] == '300', l[8])
-check('line cost is packs x pack price (M750)', l[10] == 'M750.00', l[10])
-check('an urgent item is flagged red',
-      _re.search(r'<tr class="expired">\s*<td>Paracetamol, 500 mg', body) is not None)
+check('only pack size and quantity follow the name', len(l) == 2, str(l))
+check('pack size is shown (100)', l[0] == '100', str(l))
+check('3 months cover minus stock (250 units) rounds UP to 3 packs', l[1] == '3', str(l))
 
 l = line(body, 'Zinc Sulphate, 20 mg')
-check('an out-of-stock item reads "Out of stock"', l[4] == 'Out of stock', l[4])
+check('an out-of-stock item orders a full 3 months (3 packs)', l[1] == '3', str(l))
 
-print('\n--- 6. Grouped by supplier, with totals ---')
-check('suppliers appear as their own sections',
-      'MedSupply &mdash; 1 item(s)' in body and 'PharmaCo &mdash; 1 item(s)' in body)
-check('summary section present', '<h3>Summary</h3>' in body)
-check('grand total is M1500.00', 'M1500.00' in body, )
-check('total packs is 6', '<td>6</td>' in body)
+print('\n--- 6. One flat list, not grouped by supplier ---')
+check('suppliers are not section headings',
+      'MedSupply' not in body and 'PharmaCo' not in body)
+check('a single table holds every line',
+      body[body.index('<h2>Order Request</h2>'):].count('<table>') == 1)
+check('lines are in name order across suppliers',
+      body.index('Paracetamol, 500 mg') < body.index('Zinc Sulphate, 20 mg'))
+check('no cost columns', 'Line Cost' not in body and 'Price/Pack' not in body)
+check('total packs is 6', '<strong>6</strong> pack(s)' in body)
 check('a print button is offered', 'window.print()' in body)
-check('the estimate is qualified', 'indicative rather than a quotation' in body)
 
 print('\n--- 7. Months of cover changes the quantity ---')
 for months, packs in [('2', '2'), ('3', '3'), ('4', '4'), ('6', '6')]:
     b = c.post('/reports', data={'report_type': 'order_request',
                                  'cover_months': months}).data.decode()
     l = line(b, 'Paracetamol, 500 mg')
-    check(f'{months} months cover orders {packs} packs', l[7] == packs, f'{l[7]} (row {l})')
+    check(f'{months} months cover orders {packs} packs', l[1] == packs, str(l))
 b = c.post('/reports', data={'report_type': 'order_request',
                              'cover_months': '99'}).data.decode()
 check('an invalid cover period falls back to 3 months', 'Cover:</strong> 3 months' in b)
@@ -220,13 +215,11 @@ consume('Partial Item, 10 mg', 100)
 body = c.post('/reports', data={'report_type': 'order_request',
                                 'cover_months': '3'}).data.decode()
 l = line(body, 'Exact Item, 10 mg')
-check('an exact multiple orders exactly that many packs', l[7] == '10', str(l))
-check('units match the shortfall exactly', l[8] == '300', str(l))
+check('an exact multiple orders exactly that many packs', l[1] == '10', str(l))
 l = line(body, 'Partial Item, 10 mg')
-check('a partial pack rounds up (7.5 -> 8)', l[7] == '8', str(l))
-check('units exceed the shortfall as a result', l[8] == '320' and l[5] == '300', str(l))
+check('a partial pack rounds up (7.5 -> 8)', l[1] == '8', str(l))
 
-print('\n--- 9. Missing prices and suppliers ---')
+print('\n--- 9. Missing prices and suppliers do not matter ---')
 reset()
 login()
 meds.insert_one({'name': 'Unpriced Item, 10 mg', 'balance': 0, 'batch': 'B',
@@ -234,12 +227,9 @@ meds.insert_one({'name': 'Unpriced Item, 10 mg', 'balance': 0, 'batch': 'B',
 consume('Unpriced Item, 10 mg', 100)
 body = c.post('/reports', data={'report_type': 'order_request',
                                 'cover_months': '3'}).data.decode()
-check('an item with no pack price is still listed', 'Unpriced Item, 10 mg' in body)
-check('its cost is shown as a dash rather than zero', '&ndash;' in body or '–' in body)
-check('unpriced items are counted and flagged',
-      'no pack price on file' in body)
-check('an item with no supplier is grouped as such',
-      'Supplier not recorded' in body)
+check('an item with no pack price or supplier is still listed',
+      'Unpriced Item, 10 mg' in body)
+check('no supplier heading is invented for it', 'Supplier not recorded' not in body)
 
 print('\n--- 10. Nothing to order, and access ---')
 reset()
@@ -250,7 +240,7 @@ body = c.post('/reports', data={'report_type': 'order_request',
                                 'cover_months': '3'}).data.decode()
 check('a fully stocked pharmacy says nothing needs ordering',
       'Nothing needs ordering' in body)
-check('no summary table when there is nothing to order', '<h3>Summary</h3>' not in body)
+check('no table when there is nothing to order', 'pack(s) in total' not in body)
 
 reset()
 login()
@@ -287,10 +277,9 @@ ls = line(body, 'Single Item, 10 mg')
 print('   unsized:', lu)
 print('   single :', ls)
 check('an unrecorded pack size says so rather than showing 1',
-      lu[6] == 'not recorded', lu[6])
-check('a genuine pack size of 1 still shows 1', ls[6] == '1', ls[6])
-check('quantities still fall back to single units', lu[8] == '300', lu[8])
-check('unsized items are counted in the summary', '<td>1</td>' in body)
+      lu[0] == 'not recorded', str(lu))
+check('a genuine pack size of 1 still shows 1', ls[0] == '1', str(ls))
+check('quantities still fall back to single units', lu[1] == '300', str(lu))
 check('the reader is warned to check against the supplier pack',
       'no pack size on file' in body)
 check('the warning explains how it gets fixed',
@@ -313,9 +302,8 @@ body = c.post('/reports', data={'report_type': 'order_request',
                                 'cover_months': '3'}).data.decode()
 l = line(body, 'Unsized Item, 10 mg')
 print('   after delivery:', l)
-check('the request now shows the real pack size', l[6] == '100', l[6])
-check('and asks for whole packs (200 units = 2 packs)', l[7] == '2' and l[8] == '200', str(l))
-check('and can now cost it', l[10] == 'M500.00', l[10])
+check('the request now shows the real pack size', l[0] == '100', str(l))
+check('and asks for whole packs (200 units = 2 packs)', l[1] == '2', str(l))
 check('the unsized warning is gone', 'no pack size on file' not in body)
 
 print('\n--- 13. Pack size can be set directly, without waiting ---')
@@ -339,7 +327,7 @@ check('editing derives the unit price', m['price'] == 2.50, str(m['price']))
 l = line(c.post('/reports', data={'report_type': 'order_request',
                                   'cover_months': '3'}).data.decode(),
          'Unsized Item, 10 mg')
-check('the request picks it up immediately', l[6] == '100' and l[7] == '3', str(l))
+check('the request picks it up immediately', l[0] == '100' and l[1] == '3', str(l))
 
 for bad in ('0', '-1', 'abc'):
     c.post('/edit-medication', data={'med_name': 'Unsized Item, 10 mg', 'balance': '0',

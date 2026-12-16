@@ -233,7 +233,7 @@ check('only controlled drugs are in it',
       all(x[1] == 'Morphine, 10 mg' for x in rows[1:] if x),
       str([x[1] for x in rows[1:] if x]))
 
-print('\n--- 6. The order request flattens its groups into rows ---')
+print('\n--- 6. The order request is a flat list ---')
 r = download('order_request', **RANGE)
 check('it downloads', r.headers.get('Content-Type', '').startswith('text/csv'),
       r.headers.get('Content-Type'))
@@ -241,13 +241,8 @@ check('it is named for the order', 'order-request' in
       r.headers.get('Content-Disposition', ''),
       r.headers.get('Content-Disposition'))
 rows = rows_of(r)
-check('the supplier is a column, not a heading the sheet cannot sort on',
-      rows[0][0] == 'Supplier', str(rows[0]))
-check('packs to order is in there', 'Packs to Order' in rows[0], str(rows[0]))
-body_rows = [x for x in rows[1:] if x]
-check('each line names its own supplier',
-      all(x[0] for x in body_rows) if body_rows else True,
-      str(body_rows[:2]))
+check('only medication, pack size and quantity',
+      rows[0] == ['Medication', 'Pack Size', 'Quantity Required (packs)'], str(rows[0]))
 
 print('\n--- 7. A report with no table says so instead of sending an empty file ---')
 r = c.post('/reports', data={'report_type': 'monthly_summary', 'export': 'csv',
