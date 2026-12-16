@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import re
+import calendar
 import csv
 import hmac
 import io
@@ -44,6 +45,7 @@ from markupsafe import escape  # FIX: used to prevent XSS in nav links
 load_dotenv()
 
 from error_logger import init_error_logging, write_app_warning
+import batches as _bt
 from bson import ObjectId
 from bson.errors import InvalidId
 
@@ -394,12 +396,19 @@ def init_db_collections() -> None:
         db['app_warnings'].create_index([('timestamp', -1)])
         db['app_warnings'].create_index([('warning_type', 1)])
         db['app_warnings'].create_index([('user', 1)])
+        # The open "not found" count beside the Audit Log link, on every page.
+        db['app_warnings'].create_index([('resolved', 1), ('warning_type', 1)])
+        # One-time keys of sent forms (see _claim_submission): two days is
+        # far longer than any resend, after which they go by themselves.
+        db['form_submissions'].create_index([('at', 1)], expireAfterSeconds=2 * 86400)
 
         # Also index the collections the rest of the app queries heavily,
         # since dispense/receive/reports all filter or sort on these.
         db['transactions'].create_index([('timestamp', -1)])
         db['transactions'].create_index([('transaction_id', 1)])
         db['transactions'].create_index([('type', 1), ('timestamp', -1)])
+        # Received lines waiting for their batch or expiry (the menu count).
+        db['transactions'].create_index([('type', 1), ('details_pending', 1)])
         db['transactions'].create_index([('med_name', 1)])
         db['medications'].create_index([('name', 1)], unique=True)
         db['medications'].create_index([('code', 1)], unique=True, sparse=True)
@@ -592,10 +601,20 @@ def get_nav_links() -> str:
         # but any HTML characters in the name are neutralised.
         name = escape(user.get('name', user.get('login', 'User')))
         add_med_link = '<a href="/add-medication">Add Medication</a> | ' if is_admin else ''
-        audit_link = '<a href="/audit">Audit Log</a> | ' if is_admin else ''
+        # "Not found" warnings no one has looked at yet show beside the link,
+        # and lead straight to them; marking them resolved clears the number.
+        unresolved = _unresolved_not_found_count() if is_admin else 0
+        audit_link = ('' if not is_admin else
+                      f'<a href="/audit?view=warnings&amp;only=unresolved">Audit Log <strong>({unresolved})</strong></a> | '
+                      if unresolved else '<a href="/audit">Audit Log</a> | ')
         # NEW (Stock Take): admin-only physical count page.
         stock_take_link = '<a href="/stock-take">Stock Take</a> | ' if is_admin else ''
         owner_link = '<a href="/owner-reports">Owner Reports</a> | ' if is_admin else ''
+        # Received lines still waiting for their batch or expiry, like the
+        # "not found" count: the number leads to them; uploading clears it.
+        details_due = _details_pending_count()
+        receive_link = (f'<a href="/receive?details=pending">Receiving <strong>({details_due})</strong></a>'
+                        if details_due else '<a href="/receive">Receiving</a>')
         return f"""
         <p class="nav-links"><strong>Navigate:</strong>
             <a href="/sell">Point of Sale</a> |
@@ -603,7 +622,7 @@ def get_nav_links() -> str:
             <a href="/refills">Refill calls</a> |
             <a href="/meeting-log">Medication Errors</a> |
             <a href="/dashboard">Dashboard</a> |
-            <a href="/receive">Receiving</a> |
+            {receive_link} |
             <a href="/write-off">Write-offs</a> |
             <a href="/temperature">Temperature</a> |
             {add_med_link}
@@ -1101,6 +1120,35 @@ def _push_reminder(db: Any, sale: Doc) -> str:
     return note
 
 
+def _claim_submission(db: Any, kind: str, key: Any) -> str | None | bool:
+    """Claim a form's one-time key before anything is written.
+
+    Every Point of Sale form carries a fresh random key. The first send
+    claims it; the same form sent again - a double press, a slow connection
+    retried, the browser's back button and resend - finds it taken and
+    writes nothing. The claim is one atomic insert, so even two sends at the
+    same moment cannot both win. Returns the claim id, False when the key
+    was already used, or None when there is no usable key (an old page still
+    open), in which case the sale goes ahead as before.
+    """
+    key = str(key or '').strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{32}', key):
+        return None
+    sid = f'{kind}:{key}'
+    try:
+        db['form_submissions'].insert_one({'_id': sid, 'user': (session.get('user') or {}).get('name'),
+                                           'at': datetime.utcnow()})
+    except DuplicateKeyError:
+        return False
+    return sid
+
+
+def _release_submission(db: Any, claimed: Any) -> None:
+    """Free a key when nothing was saved, so the corrected form can be sent."""
+    if isinstance(claimed, str):
+        db['form_submissions'].delete_one({'_id': claimed})
+
+
 @app.route('/sell', methods=['GET', 'POST'])
 @login_required
 def sell() -> ResponseReturnValue:
@@ -1108,19 +1156,23 @@ def sell() -> ResponseReturnValue:
     if request.method == 'GET':
         return render_template('sell.html', nav_links=get_nav_links(),
                                message=message, message_class=message_class,
-                               payment_methods=PAYMENT_METHODS, form={})
+                               payment_methods=PAYMENT_METHODS, form={},
+                               submission_key=uuid4().hex)
     form = request.form
     try:
         db = get_mongo_client()[DB_NAME]
         medications, transactions = db['medications'], db['transactions']
         current_user = session['user']['name']
+        claimed: str | None | bool = None
 
         def refuse(msg: str, cls: str = 'error') -> ResponseReturnValue:
             # The basket is kept on screen, so the cashier fixes one line
             # rather than ringing the whole sale up again.
+            _release_submission(db, claimed)
             return render_template('sell.html', nav_links=get_nav_links(),
                                    message=msg, message_class=cls,
-                                   payment_methods=PAYMENT_METHODS, form=form), 422
+                                   payment_methods=PAYMENT_METHODS, form=form,
+                                   submission_key=uuid4().hex), 422
 
         lines, problem = _sale_lines_from_form(form)
         if problem:
@@ -1222,7 +1274,24 @@ def sell() -> ResponseReturnValue:
                 return refuse(f'Amount tendered M{tendered:.2f} is less than the total M{total:.2f}.')
             change = _money(tendered - total)
 
+        # Every check has passed: claim the form's one-time key before
+        # anything is written, so the same sale sent again is never rung up
+        # twice. The repeat is taken to the receipt of the sale already made.
+        claimed = _claim_submission(db, 'sale', form.get('submission_key'))
+        if claimed is False:
+            first = db['form_submissions'].find_one(
+                {'_id': f"sale:{str(form.get('submission_key')).strip().lower()}"}) or {}
+            write_app_warning('repeat_submission',
+                              f'The same sale form was sent again by {current_user}; ignored, '
+                              f'nothing was sold twice.')
+            flash('Already saved - that was the same sale sent again, so it was ignored. '
+                  'Nothing was sold twice.', 'partial')
+            if first.get('receipt_no'):
+                return redirect(url_for('receipt', receipt_no=first['receipt_no']))
+            return redirect(url_for('sell'))
         receipt_no = _next_receipt_no(db)
+        if isinstance(claimed, str):
+            db['form_submissions'].update_one({'_id': claimed}, {'$set': {'receipt_no': receipt_no}})
         entered_at = datetime.utcnow()
         # A paper sale is dated when it happened, so the register, the cash-up
         # and the stock movement all fall on the right day.
@@ -1239,10 +1308,13 @@ def sell() -> ResponseReturnValue:
             if res.modified_count != 1:
                 for n2, q2 in taken:
                     medications.update_one({'name': n2}, {'$inc': {'balance': q2}})
+                    _sync_batches(medications, n2)
                 transactions.delete_many({'transaction_id': sale_id, 'type': 'dispense'})
                 return refuse(f'{name} was sold at another till a moment ago and there '
                               f'is no longer enough. Nothing was sold — check and try again.')
             taken.append((name, qty))
+            # The units come off the batch that expires first.
+            _sync_batches(medications, name)
             cost = med.get('price', 0) or 0
             sell_price = _money(med.get('selling_price'))
             line_total = _money(sell_price * qty)
@@ -1298,7 +1370,7 @@ def sell() -> ResponseReturnValue:
         return render_template('sell.html', nav_links=get_nav_links(),
                                message='Database connection failed. Nothing was sold.',
                                message_class='error', payment_methods=PAYMENT_METHODS,
-                               form=form), 500
+                               form=form, submission_key=uuid4().hex), 500
 
 
 # ---------------------------------------------------------------------------
@@ -1341,6 +1413,7 @@ def write_off() -> ResponseReturnValue:
                 return redirect(url_for('write_off'))
             price = med.get('price', 0) or 0
             medications.update_one({'name': name}, {'$inc': {'balance': -qty}})
+            _sync_batches(medications, name)
             transactions.insert_one({
                 'type': 'damage', 'med_name': name,
                 'quantity': -qty,                    # signed, like expiry
@@ -1528,6 +1601,47 @@ def _unit_price(pack_price: float, pack_size: float | None) -> float:
     return pack_price / pack_size if pack_size else pack_price
 
 
+def _details_missing(batch: Any, expiry_date: Any) -> list[str]:
+    """Which of a received line's batch and expiry are still to come."""
+    return [f for f, v in (('batch', batch), ('expiry', expiry_date)) if not str(v or '').strip()]
+
+
+DETAILS_PENDING: Query = {'type': 'receive', 'details_pending.0': {'$exists': True}}
+
+
+def _details_pending_count() -> int:
+    """Received lines still waiting for their batch or expiry, for the menu."""
+    try:
+        return get_mongo_client()[DB_NAME]['transactions'].count_documents(DETAILS_PENDING)
+    except Exception:
+        return 0
+
+
+def _sync_batches(medications: Collection, name: str,
+                  op: Callable[[list[Doc]], Any] | None = None, moved: float = 0) -> list[Doc] | None:
+    """Keep an item's batches in step with its balance (see batches.py):
+    after every change to a balance, and with op for a change that names a
+    batch - a delivery, a correction, expired stock written off.
+
+    Never lets a failure here undo or block the stock movement itself, which
+    has already been made: the batch split is put right by the next change
+    or the next count, and the failure is logged.
+    """
+    try:
+        return _bt.sync(medications, name, op, moved=moved)
+    except Exception as e:                       # pragma: no cover - logged, not raised
+        write_app_warning('batch_sync_failed', f'Batches of "{name}" were not updated: {e}',
+                          {'med_name': name})
+        return None
+
+
+def _receipt_off(rx: Doc) -> Callable[[list[Doc]], Any]:
+    """Take a receiving line back off the batch it went onto."""
+    pending = str(rx['_id']) if rx.get('details_pending') else None
+    return lambda bl: _bt.take_from(bl, rx.get('batch'), rx.get('expiry_date'),
+                                    rx.get('quantity') or 0, pending=pending)
+
+
 def _write_receive_line(medications: Collection, transactions: Collection, d: Doc,
                         med: Doc, quantity: int, pack_size: int, pack_price: float,
                         batch: str, expiry_date: str, user: str) -> tuple[float, float]:
@@ -1539,15 +1653,22 @@ def _write_receive_line(medications: Collection, transactions: Collection, d: Do
     """
     price = _unit_price(pack_price, pack_size)
     line_value = quantity * pack_price / pack_size
+    # The batch and expiry may come later (they take time to read off the
+    # boxes, and receiving must not wait for them). Until they do, the line is
+    # flagged details_pending.
+    pending = _details_missing(batch, expiry_date)
+    tx_id = ObjectId()
     medications.update_one(
         {'name': med['name']},
         {'$inc': {'balance': quantity},
-         '$set': {'batch': batch, 'price': price, 'expiry_date': expiry_date,
+         '$set': {'price': price,
                   'pack_size': pack_size, 'pack_price': pack_price,
                   'stock_receiver': d['stock_receiver'],
                   'order_number': d['order_number'], 'supplier': d['supplier'],
                   'invoice_number': d['invoice_number']}})
     transactions.insert_one({
+        '_id': tx_id,
+        **({'details_pending': pending} if pending else {}),
         'type': 'receive',
         'med_name': med['name'], 'quantity': quantity, 'batch': batch,
         'price': price, 'pack_size': pack_size, 'pack_price': pack_price,
@@ -1559,11 +1680,96 @@ def _write_receive_line(medications: Collection, transactions: Collection, d: Do
         'delivery_id': str(d['_id']), 'delivery_reference': d['reference'],
         'user': user, 'timestamp': datetime.utcnow(),
     })
+    # The delivery goes on the shelf as its own batch (or onto the same batch
+    # already there). The item's expiry is then its earliest batch on hand.
+    # A line whose batch or expiry is still to come is a batch of its own,
+    # tied to this line, until the details sheet fills it in.
+    _sync_batches(medications, med['name'],
+                  lambda bl: _bt.add(bl, batch, expiry_date, quantity,
+                                     pending=str(tx_id) if pending else None),
+                  moved=quantity)
     return price, line_value
 
 
+def _supplier_name_key(supplier: Any) -> str:
+    """A supplier's name as typed on deliveries and lists, made one:
+    "Pharma Beyond (Pty) Ltd", "PHARMA BEYOND" and "Pharma-Beyond" agree."""
+    t = re.sub(r'\((pty|proprietary)\)|\b(pty|ltd|limited|inc|cc)\b\.?', ' ', str(supplier or '').lower())
+    return ' '.join(re.sub(r'[^a-z0-9]+', ' ', t).split()).upper()
+
+
+def _supplier_key(supplier: Any, code: Any) -> str:
+    """A supplier's item code as kept on our item: the same number from two
+    suppliers can be two different things, so the supplier goes with it."""
+    c = re.sub(r'[^A-Z0-9]', '', str(code or '').upper())
+    return f'{_supplier_name_key(supplier)}|{c}' if c else ''
+
+
+def _invoice_matcher(names: list[str], supplier: str = '') -> Any:
+    """How a supplier sheet's row is put on our item: our code, then the
+    supplier's code already matched to it, then the name as written.
+    Returns match(raw, code_cell, sup_code) -> (name, suggestions, guessed,
+    supplier code)."""
+    match = _med_matcher(names)
+    active = set(names)
+    by_code: dict[str, str] = {}
+    by_supplier_code: dict[str, str] = {}
+    try:
+        for m in get_mongo_client()[DB_NAME]['medications'].find(
+                {}, {'_id': 0, 'name': 1, 'code': 1, 'supplier_codes': 1}):
+            if m.get('name') not in active:
+                continue
+            if m.get('code'):
+                by_code[str(m['code']).upper()] = m['name']
+            for k in m.get('supplier_codes') or []:
+                by_supplier_code.setdefault(k, m['name'])
+    except Exception:
+        pass
+
+    def match_row(raw: str, code_cell: str, sup_code: str) -> tuple[str | None, list[str], bool, str]:
+        # A "Code" column is ours when it holds one of our codes (our own
+        # template); otherwise it is the supplier's number for the item.
+        if code_cell and code_cell.upper() not in by_code and not sup_code:
+            sup_code, code_cell = code_cell, ''
+        if code_cell.upper() in by_code:
+            return by_code[code_cell.upper()], [], False, sup_code
+        if _supplier_key(supplier, sup_code) in by_supplier_code:
+            # The supplier's code was matched to our item before: exact.
+            return by_supplier_code[_supplier_key(supplier, sup_code)], [], False, sup_code
+        name, sugg, guessed = match(raw) if raw else (None, [], False)
+        return name, sugg, guessed, sup_code
+    return match_row
+
+
+def _details_rows(upload: Any, names: list[str], supplier: str = '') -> Doc:
+    """The batches and expiry dates from a sheet sent later for a delivery:
+    {our item: [(batch, ISO expiry), ...]}, and the rows that could not be put
+    on an item. The quantity and price are not needed and not read."""
+    table = _find_table(_read_upload(upload), ['med', 'code', 'supplier_code', 'batch', 'expiry'],
+                        [['med', 'code', 'supplier_code'], ['batch', 'expiry']])
+    cols, match_row = table['cols'], _invoice_matcher(names, supplier)
+    found: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    unplaced: list[str] = []
+    for r in table['rows']:
+        raw = str(_cell(r, cols, 'med') or '').strip()
+        code = str(_cell(r, cols, 'code') or '').strip()
+        sup = str(_cell(r, cols, 'supplier_code') or '').strip()
+        if not (raw or code or sup) or _heading_key(raw) in ('total', 'subtotal', 'sub total', 'vat',
+                                                             'grand total', 'total due', 'balance due'):
+            continue
+        name, _sugg, guessed, _sc = match_row(raw, code, sup)
+        batch = ' '.join(str(_cell(r, cols, 'batch') or '').split())
+        exp, _bad = _checklist_date(_cell(r, cols, 'expiry'))
+        if not name or guessed:
+            unplaced.append(raw or code or sup)
+            continue
+        if batch or exp:
+            found[name].append((batch, exp or ''))
+    return {'found': found, 'unplaced': unplaced, 'sheet': table['sheet']}
+
+
 def _invoice_rows(upload: Any, names: list[str], meds_by_name: dict[str, Doc],
-                  qty_mode: str) -> Doc:
+                  qty_mode: str, supplier: str = '') -> Doc:
     """An invoice spreadsheet read into delivery lines, for checking.
 
     Quantity can come as single units, as packs, or as a plain "Qty". A plain
@@ -1574,16 +1780,17 @@ def _invoice_rows(upload: Any, names: list[str], meds_by_name: dict[str, Doc],
     """
     table = _find_table(_read_upload(upload),
                         ['med', 'units', 'packs', 'qty', 'pack_size', 'pack_price',
-                         'unit_price', 'total', 'batch', 'expiry'],
+                         'unit_price', 'total', 'batch', 'expiry', 'code', 'supplier_code'],
                         [['med'], ['units', 'packs', 'qty']])
-    cols, match = table['cols'], _med_matcher(names)
+    cols, match_row = table['cols'], _invoice_matcher(names, supplier)
     out: Docs = []
     for r in table['rows']:
         raw = str(_cell(r, cols, 'med') or '').strip()
         if not raw or _heading_key(raw) in ('total', 'subtotal', 'sub total', 'vat',
                                              'grand total', 'total due', 'balance due'):
             continue
-        name, sugg, guessed = match(raw)
+        name, sugg, guessed, sup_code = match_row(raw, str(_cell(r, cols, 'code') or '').strip(),
+                                                  str(_cell(r, cols, 'supplier_code') or '').strip())
         med = meds_by_name.get(name or '') or {}
         ps = _cell_num(_cell(r, cols, 'pack_size'))
         pack_size = int(ps) if ps and ps >= 1 else int(med.get('pack_size') or 1)
@@ -1612,9 +1819,10 @@ def _invoice_rows(upload: Any, names: list[str], meds_by_name: dict[str, Doc],
         exp, bad_date = _checklist_date(_cell(r, cols, 'expiry'))
         problems = []
         if not name:
-            problems.append('not on the medication list' +
-                            (f' - did you mean {", ".join(sugg[:3])}?' if sugg else
-                             ' - add it under Add Medication first'))
+            problems.append('not on the medication list as named on the invoice'
+                            + (f' - did you mean {", ".join(sugg[:3])}?' if sugg else '')
+                            + ' Type our name for it in the box; it is remembered for the next'
+                            ' invoice. A new item: add it under Add Medication first')
         elif guessed:
             problems.append(f'read "{raw}" as this - check it')
         if units is None:
@@ -1625,17 +1833,18 @@ def _invoice_rows(upload: Any, names: list[str], meds_by_name: dict[str, Doc],
             problems.append('no price')
         if bad_date:
             problems.append(f'expiry {bad_date}')
-        elif not exp:
-            problems.append('no expiry date')
         batch = str(_cell(r, cols, 'batch') or '').strip()
-        if not batch:
-            problems.append('no batch')
+        later = [w for w, v in (('batch', batch), ('expiry', exp)) if not v]
+        # Not a problem: the line is received now and waits for them.
+        note = (f'no {" or ".join(later)} yet: received now, flagged until the sheet with '
+                f'{"it" if len(later) == 1 else "them"} is uploaded') if later and not bad_date else ''
         out.append({'raw': raw, 'name': name or raw, 'matched': bool(name), 'guessed': guessed,
+                    'supplier_code': sup_code,
                     'units': '' if units is None else _num(round(units, 4)),
                     'pack_size': pack_size,
                     'pack_price': '' if pp is None else round(pp, 2),
                     'batch': batch, 'expiry': exp or '',
-                    'problem': '; '.join(problems)})
+                    'problem': '; '.join(problems), 'note': note})
     return {'rows': out, 'sheet': table['sheet'], 'cut': table['cut']}
 
 
@@ -1915,8 +2124,12 @@ def receive() -> ResponseReturnValue:
                     quantity    = int(request.form['quantity'])       # single units
                     pack_size   = int(request.form.get('pack_size') or 1)
                     pack_price  = float(request.form['pack_price'])
-                    batch       = request.form['batch'].strip()
-                    expiry_date = request.form['expiry_date']
+                    # Batch and expiry may follow later; the line is then
+                    # flagged until a sheet with them is uploaded.
+                    batch       = ' '.join((request.form.get('batch') or '').split())
+                    expiry_date = (request.form.get('expiry_date') or '').strip()
+                    if expiry_date and not _parse_expiry(expiry_date):
+                        raise ValueError('the expiry date is not a date - leave it blank to add it later')
                     if quantity < 1:
                         raise ValueError('quantity must be at least 1')
                     if pack_size < 1:
@@ -1956,14 +2169,77 @@ def receive() -> ResponseReturnValue:
                     medications, transactions, d, existing_med, quantity, pack_size,
                     pack_price, batch, expiry_date, current_user)
                 packs = quantity / pack_size
+                later = _details_missing(batch, expiry_date)
                 flash(f'{med_name}: {quantity} units received onto {d["reference"]} '
                       f'({packs:g} x pack of {pack_size} at M{pack_price:.2f} = '
-                      f'M{line_value:.2f}; unit price M{price:.4f}).')
+                      f'M{line_value:.2f}; unit price M{price:.4f}).'
+                      + (f' Its {" and ".join(later)} {"is" if len(later) == 1 else "are"} still to come: '
+                         f'the line is flagged until they are uploaded.' if later else ''))
                 # line_added tells the page the line really posted, so the
                 # half-typed draft can be dropped. The page must not try to
                 # work this out by reading its own text.
                 return redirect(url_for('receive', delivery_id=str(d['_id']),
                                         line_added=1))
+
+            if action == 'upload_details':
+                # The batches and expiry dates, sent later for lines already
+                # received. Moves no stock, so a closed delivery takes it too.
+                d = _load_delivery(deliveries, request.form.get('delivery_id'))
+                if not d:
+                    flash('Delivery not found.')
+                    return redirect(url_for('receive'))
+                back = redirect(url_for('receive', delivery_id=str(d['_id']), _anchor='details'))
+                waiting = list(transactions.find({**DETAILS_PENDING, 'delivery_id': str(d['_id'])}))
+                if not waiting:
+                    flash(f"No line on {d['reference']} is waiting for a batch or expiry.")
+                    return back
+                names = [m['name'] for m in medications.find({}, {'_id': 0, 'name': 1})]
+                try:
+                    got = _details_rows(_uploaded('sheet'), names, d.get('supplier') or '')
+                except ValueError as e:
+                    flash(f'The sheet could not be read: {e}.')
+                    return back
+                filled: list[str] = []
+                still: list[str] = []
+                for tx in waiting:
+                    sheet_rows = got['found'].get(tx['med_name']) or []
+                    batches = list(dict.fromkeys(b for b, _ in sheet_rows if b))
+                    expiries = sorted(e for _, e in sheet_rows if e)
+                    # Two batches for one line: both are kept, and the
+                    # earlier expiry, so the stock is never shown as lasting
+                    # longer than its first batch.
+                    new_batch = tx.get('batch') or ', '.join(batches)
+                    new_exp = tx.get('expiry_date') or (expiries[0] if expiries else '')
+                    if new_batch == (tx.get('batch') or '') and new_exp == (tx.get('expiry_date') or ''):
+                        still.append(tx['med_name'])
+                        continue
+                    later = _details_missing(new_batch, new_exp)
+                    transactions.update_one({'_id': tx['_id']}, {
+                        '$set': {'batch': new_batch, 'expiry_date': new_exp,
+                                 'details_added_by': current_user, 'details_added_at': datetime.utcnow(),
+                                 **({'details_pending': later} if later else {})},
+                        **({} if later else {'$unset': {'details_pending': ''}}),
+                        '$push': {'corrections': {'at': datetime.utcnow(), 'by': current_user,
+                                                  'changes': {'batch': {'from': tx.get('batch'), 'to': new_batch},
+                                                              'expiry_date': {'from': tx.get('expiry_date'),
+                                                                              'to': new_exp}},
+                                                  'source': 'details sheet'}}})
+                    # The line's batch on the shelf takes its details; the
+                    # item's expiry is then its earliest batch on hand.
+                    _sync_batches(medications, tx['med_name'],
+                                  lambda bl, t=tx, b=new_batch, e=new_exp:
+                                  _bt.fill_pending(bl, str(t['_id']), b, e))
+                    (still if later else filled).append(tx['med_name'])
+                write_audit_entry('UPDATE', 'receive', d['reference'],
+                                  f'batch and expiry added from a sheet by {current_user}: '
+                                  f'{len(filled)} line(s) complete'
+                                  + (f'; still waiting: {_brief(still)}' if still else ''))
+                flash(f"{len(filled)} line(s) on {d['reference']} now have their batch and expiry."
+                      + (f" Still waiting: {_brief(still)} - not on the sheet, or the sheet did not "
+                         f"have both." if still else '')
+                      + (f" Not matched to an item: {_brief(got['unplaced'])}." if got['unplaced'] else ''),
+                      'success' if not still else 'partial')
+                return back
 
             if action in ('upload_lines', 'lines_bulk', 'discard_upload'):
                 d = _load_delivery(deliveries, request.form.get('delivery_id'))
@@ -1985,20 +2261,42 @@ def receive() -> ResponseReturnValue:
                         {}, {'_id': 0, 'name': 1, 'pack_size': 1})}
                     mode = 'units' if request.form.get('qty_mode') == 'units' else 'packs'
                     try:
-                        found = _invoice_rows(_uploaded('sheet'), names, meds_by, mode)
+                        found = _invoice_rows(_uploaded('sheet'), names, meds_by, mode,
+                                              d.get('supplier') or '')
                     except ValueError as e:
                         flash(f'The invoice could not be read: {e}.')
                         return back
                     if not found['rows']:
                         flash('The sheet has headings but no lines under them.')
                         return back
+                    # The same sheet uploaded again after some of it was
+                    # posted: a line already received on this delivery (same
+                    # item, same units) comes up unticked and says so, so it
+                    # is not received twice by accident.
+                    already: dict[tuple[str, int], int] = defaultdict(int)
+                    for l in transactions.find({'type': 'receive', 'delivery_id': str(d['_id'])},
+                                               {'med_name': 1, 'quantity': 1}):
+                        already[(l['med_name'], int(l.get('quantity') or 0))] += 1
+                    repeats = 0
+                    for r in found['rows']:
+                        try:
+                            key = (r['name'], int(float(r['units'])))
+                        except (TypeError, ValueError):
+                            continue
+                        if r.get('matched') and already.get(key):
+                            already[key] -= 1
+                            r['include'] = False
+                            r['already'] = True
+                            repeats += 1
                     _draft_put(db, login, 'receive', str(d['_id']), found['rows'],
                                {'sheet': found['sheet'], 'mode': mode})
-                    flagged = sum(1 for r in found['rows'] if r['problem'])
+                    flagged = sum(1 for r in found['rows'] if r['problem'] and not r.get('already'))
                     flash(f"Read {len(found['rows'])} line(s) from \"{found['sheet']}\". "
                           f"Nothing has been added yet - check the lines below"
                           + (f' ({flagged} need attention)' if flagged else '')
                           + ', then press Add These Lines.'
+                          + (f' {repeats} line(s) were already received on this delivery: they are '
+                             f'unticked and marked, so they are not received twice.' if repeats else '')
                           + (' Only the first 2000 rows were read.' if found['cut'] else ''))
                     return back
 
@@ -2016,7 +2314,15 @@ def receive() -> ResponseReturnValue:
                         'batch': (request.form.get(f'batch__{i}') or '').strip(),
                         'expiry': (request.form.get(f'expiry__{i}') or '').strip(),
                     })
+                # The supplier's item code is not on the page: it comes from
+                # the waiting lines the page was drawn from.
+                was = (_draft_get(db, login, 'receive', str(d['_id'])) or {}).get('rows') or []
+                for i, r in enumerate(rows):
+                    if i < len(was) and was[i].get('supplier_code'):
+                        r['supplier_code'] = was[i]['supplier_code']
                 plan, problems = [], []
+                learned: list[tuple[str, str]] = []
+                learned_codes: list[tuple[str, str]] = []
                 for i, r in enumerate(rows):
                     if not r['include']:
                         continue
@@ -2040,13 +2346,17 @@ def receive() -> ResponseReturnValue:
                     if not med:
                         problems.append(f'{label}: not on the medication list')
                         continue
-                    if not r['batch']:
-                        problems.append(f'{label}: enter the batch')
-                        continue
-                    if not _parse_expiry(r['expiry']):
-                        problems.append(f'{label}: enter a valid expiry date')
+                    # A missing batch or expiry does not hold the line up: it
+                    # is received now and flagged until they are uploaded.
+                    if r['expiry'] and not _parse_expiry(r['expiry']):
+                        problems.append(f'{label}: the expiry date is not a date - leave it blank '
+                                        f'to add it later')
                         continue
                     plan.append((med, qty, ps, pp, r['batch'], r['expiry']))
+                    if r.get('raw'):
+                        learned.append((r['raw'], med['name']))
+                    if r.get('supplier_code'):
+                        learned_codes.append((r['supplier_code'], med['name']))
                 # Every ticked line is checked before any stock moves, so one
                 # bad line does not leave half an invoice on the shelf.
                 if problems or not plan:
@@ -2062,12 +2372,42 @@ def receive() -> ResponseReturnValue:
                 for med, qty, ps, pp, batch, exp in plan:
                     total += _write_receive_line(medications, transactions, d, med, qty, ps, pp,
                                                  batch, exp, current_user)[1]
-                _draft_drop(db, login, 'receive', str(d['_id']))
+                # What the invoice called each item, and the supplier's code
+                # for it, so that supplier's next invoice matches by itself.
+                remembered = _remember_supplier_names(medications, learned, d['reference'])
+                remembered += _remember_supplier_codes(medications, d.get('supplier') or '',
+                                                       learned_codes, d['reference'])
+                # The lines left unticked stay waiting, with any corrections
+                # made on the page, to be posted later. The upload is cleared
+                # only when nothing is left (or it is discarded).
+                draft = _draft_get(db, login, 'receive', str(d['_id'])) or {}
+                left: Docs = []
+                for i, r in enumerate(rows):
+                    if r['include']:
+                        continue
+                    kept = dict(was[i]) if i < len(was) else {}
+                    kept.update({k: r[k] for k in ('name', 'raw', 'units', 'pack_size', 'pack_price',
+                                                   'batch', 'expiry')})
+                    kept['include'] = False
+                    left.append(kept)
+                if left:
+                    _draft_put(db, login, 'receive', str(d['_id']), left,
+                               {**(draft.get('meta') or {}),
+                                'posted': int((draft.get('meta') or {}).get('posted') or 0) + len(plan)})
+                else:
+                    _draft_drop(db, login, 'receive', str(d['_id']))
                 write_audit_entry('CREATE', 'receive', d['reference'],
                                   f'{len(plan)} line(s) added from an uploaded invoice by '
                                   f'{current_user}, M{total:.2f}')
+                waiting_n = sum(1 for p_ in plan if _details_missing(p_[4], p_[5]))
                 flash(f'{len(plan)} line(s) added to {d["reference"]} from the upload, '
-                      f'worth M{total:.2f}.')
+                      f'worth M{total:.2f}.'
+                      + (f' {len(left)} line(s) left unticked are still waiting below, to post '
+                         f'later.' if left else '')
+                      + (f' {waiting_n} still need their batch or expiry: they are flagged until a '
+                         f'sheet with them is uploaded below.' if waiting_n else '')
+                      + (f' {remembered} invoice name(s) or code(s) remembered: the next invoice that'
+                         ' uses them is matched to our items by itself.' if remembered else ''))
                 return redirect(url_for('receive', delivery_id=str(d['_id'])))
 
             if action == 'close':
@@ -2114,7 +2454,23 @@ def receive() -> ResponseReturnValue:
                                           delivery.get('order_number'))
             upload_draft = _draft_get(db, session['user'].get('login'), 'receive',
                                       str(delivery['_id']))
+        # Lines waiting for their batch or expiry: on a delivery, that
+        # delivery's; on the list, which deliveries have them.
+        details_waiting: Docs = []
+        details_by_delivery: Docs = []
+        if delivery:
+            details_waiting = [l for l in delivery_lines if l.get('details_pending')]
         elif not rx_data:
+            counts: dict[str, int] = defaultdict(int)
+            for l in transactions.find(DETAILS_PENDING, {'delivery_id': 1}):
+                counts[l.get('delivery_id') or ''] += 1
+            for did, n in counts.items():
+                dd = _load_delivery(deliveries, did) if did else None
+                details_by_delivery.append({'id': did, 'n': n,
+                                            'reference': dd['reference'] if dd else 'no delivery',
+                                            'supplier': (dd or {}).get('supplier', ''),
+                                            'invoice': (dd or {}).get('invoice_number', '')})
+        if not delivery and not rx_data:
             delivery_rows = list(deliveries.find().sort([('status', 1), ('opened_at', -1)]).limit(200))
             values = _delivery_values(transactions, [str(d['_id']) for d in delivery_rows])
             for d in delivery_rows:
@@ -2137,6 +2493,7 @@ def receive() -> ResponseReturnValue:
             deliveries=delivery_rows, order_summary=order_summary,
             pager=pager, window_defaulted=window_defaulted, unit='receipts',
             upload_draft=upload_draft,
+            details_waiting=details_waiting, details_by_delivery=details_by_delivery,
         )
     except ServerSelectionTimeoutError:
         return render_template(
@@ -2373,22 +2730,96 @@ def _assign_codes_at_start() -> None:
         app.logger.warning(f'Could not assign product codes: {e}')
 
 
-def _med_aliases(names: list[str]) -> dict[str, str]:
-    """Codes and former names that should find an item, for the matcher."""
+def _med_aliases(names: list[str], suppliers: bool = True) -> dict[str, str]:
+    """Codes, former names and the names suppliers' invoices use that should
+    find an item, for the matcher."""
     wanted = set(names)
     out: dict[str, str] = {}
     try:
         db = get_mongo_client()[DB_NAME]
-        for m in db['medications'].find({}, {'_id': 0, 'name': 1, 'code': 1, 'former_names': 1}):
+        for m in db['medications'].find({}, {'_id': 0, 'name': 1, 'code': 1, 'former_names': 1,
+                                             'supplier_names': 1}):
             if m.get('name') not in wanted:
                 continue
             if m.get('code'):
                 out[m['code']] = m['name']
             for f in m.get('former_names') or []:
                 out[f] = m['name']
+            if suppliers:
+                for f in m.get('supplier_names') or []:
+                    out.setdefault(f, m['name'])
     except Exception:
         return {}
     return out
+
+
+def _remember_aliases(medications: Collection, field: str, pairs: list[tuple[str, str]],
+                      where: str, what: str) -> int:
+    """Keep each alias (a supplier's item code, or an invoice's name) on our
+    item, moving it off any other item that had it. One read of the list and
+    one batch of writes, however many there are: a supplier's whole list is
+    hundreds, and one round trip each ran past the web host's time limit.
+    """
+    wanted: dict[str, str] = {}
+    for alias, name in pairs:
+        if alias and name:
+            wanted[alias] = name                     # the last word on an alias wins
+    if not wanted:
+        return 0
+    held: dict[str, str] = {}
+    for m in medications.find({field: {'$in': list(wanted)}}, {'_id': 0, 'name': 1, field: 1}):
+        for a in m.get(field) or []:
+            if a in wanted:
+                held.setdefault(a, m['name'])
+    changes = {a: n for a, n in wanted.items() if held.get(a) != n}
+    if not changes:
+        return 0
+    ops: list[Any] = [UpdateMany({field: {'$in': list(changes)}}, {'$pull': {field: {'$in': list(changes)}}})]
+    by_item: dict[str, list[str]] = defaultdict(list)
+    for a, n in changes.items():
+        by_item[n].append(a)
+    ops += [UpdateOne({'name': n}, {'$addToSet': {field: {'$each': aliases}}}) for n, aliases in by_item.items()]
+    medications.bulk_write(ops, ordered=True)
+    shown = ', '.join(f'{a} -> {n}' for a, n in list(changes.items())[:5])
+    write_audit_entry('UPDATE', 'medication', f'{len(by_item)} item(s)',
+                      f'{len(changes)} {what} remembered ({where}): {shown}'
+                      + (f' and {len(changes) - 5} more' if len(changes) > 5 else ''))
+    return len(changes)
+
+
+def _remember_supplier_names(medications: Collection, pairs: list[tuple[str, str]],
+                             where: str) -> int:
+    """Remember the name an invoice gave an item, once a person has put that
+    line on our item and received it, so the next invoice that uses the same
+    name is matched by itself.
+
+    A supplier's name that is one of our own names (or codes) is never
+    taken: our names always mean our items. A supplier's name moved to
+    another item (a person corrected it) leaves the old one.
+    """
+    ours: set[str] = set()
+    for m in medications.find({}, {'_id': 0, 'name': 1, 'code': 1}):
+        ours.add(_match_key(m.get('name')))
+        if m.get('code'):
+            ours.add(_match_key(m['code']))
+    keep: list[tuple[str, str]] = []
+    for raw, name in pairs:
+        raw = ' '.join(str(raw or '').split())
+        k = _match_key(raw)
+        if not k or not name or k == _match_key(name) or k in ours:
+            continue
+        keep.append((raw, name))
+    return _remember_aliases(medications, 'supplier_names', keep, where, 'invoice name(s)')
+
+
+def _remember_supplier_codes(medications: Collection, supplier: str,
+                             pairs: list[tuple[str, str]], where: str) -> int:
+    """Remember a supplier's item code for our item once a line carrying it is
+    added, so that supplier's next invoice is matched by the code - which
+    stays the same when the wording of the name changes."""
+    keyed = [(_supplier_key(supplier, code), name) for code, name in pairs]
+    return _remember_aliases(medications, 'supplier_codes', [(k, n) for k, n in keyed if k], where,
+                             f'{supplier or "supplier"} item code(s)')
 
 
 def _create_medication(medications: Collection, transactions: Collection, name: str,
@@ -2519,7 +2950,7 @@ def _new_med_rows(upload: Any, existing: list[str]) -> Doc:
                          'web_category', 'chronic', 'per_day', 'barcode', 'description'],
                         [['med']])
     cols, match = table['cols'], _med_matcher(existing)
-    codes_in_use = {a: n for a, n in _med_aliases(existing).items()
+    codes_in_use = {a: n for a, n in _med_aliases(existing, suppliers=False).items()
                     if re.fullmatch(r'[A-Z0-9][A-Z0-9./_-]*', a)}
     out: Docs = []
     seen: set[str] = set()
@@ -2904,6 +3335,9 @@ def edit_medication() -> ResponseReturnValue:
                                                  {'name': 1})
                     if taken:
                         raise ValueError(f'code {new_code} is already used by {taken["name"]}')
+                # Where it sits on the shelf: optional; the count sheet is in
+                # shelf order.
+                location = _clean_location(request.form.get('location'))
                 renamed = ''
                 if new_name != med_name:
                     clash = [m['name'] for m in medications.find(
@@ -2932,8 +3366,17 @@ def edit_medication() -> ResponseReturnValue:
                     {'$set': {'batch': batch, 'price': price, 'category': category,
                               'pack_size': pack_size, 'pack_price': pack_price,
                               'expiry_date': expiry_date, 'schedule': schedule,
-                              **retail}}
+                              'location': location, **retail}}
                 )
+                # The batch and expiry shown are the earliest batch's on hand: a
+                # change to them corrects that batch. Unchanged, the batches
+                # are left as they are.
+                if (_bt.clean_batch(batch) != _bt.clean_batch(med.get('batch'))
+                        or _bt.iso(expiry_date) != _bt.iso(med.get('expiry_date'))):
+                    _sync_batches(medications, med_name,
+                                  lambda bl: _bt.relabel_earliest(
+                                      bl, batch if _bt.clean_batch(batch) != _bt.clean_batch(med.get('batch'))
+                                      else None, expiry_date or None))
                 message = 'Medication updated successfully!' + renamed + _price_warning(retail, price)
                 med_data = medications.find_one({'name': med_name})
                 return render_template('edit_medication.html', nav_links=get_nav_links(),
@@ -3214,6 +3657,265 @@ def _name_key(name: str | None) -> str:
     return (name or '').strip().lower()
 
 
+def _scope_groups(st: Doc | None) -> list[str]:
+    """The shelf groups a stock take covers. One that names none covers all.
+
+    Cycle counting: rather than counting every item every time, a stock take
+    can be opened for some of the groups only (controlled drugs this month,
+    medical supplies next), and the start page shows when each group was
+    last counted.
+    """
+    every = [g for g, _ in COUNT_GROUPS]
+    chosen = [g for g in ((st or {}).get('groups') or []) if g in every]
+    return chosen or every
+
+
+def _scope_label(st: Doc | None) -> str:
+    groups = _scope_groups(st)
+    if len(groups) == len(COUNT_GROUPS):
+        return 'Everything'
+    labels = dict(COUNT_GROUPS)
+    return ', '.join(labels[g] for g in groups)
+
+
+def _clean_location(raw: Any) -> str:
+    """A shelf location as typed, tidied: ' b3 ' -> 'B3'."""
+    text = ' '.join(str(raw or '').split()).upper()
+    return '' if text.lower() in UPLOAD_BLANKS else text[:30]
+
+
+def _shelf_key(med: Doc) -> tuple[int, list[Any], str]:
+    """Shelf order: by location (A2 before A10), items with none last,
+    then by name."""
+    loc = (med.get('location') or '').strip().upper()
+    parts: list[Any] = [(0, int(x)) if x.isdigit() else (1, x)
+                        for x in re.findall(r'\d+|[A-Z]+', loc)]
+    return (0 if loc else 1, parts, _name_key(med.get('name')))
+
+
+def _count_sheet(medications: Collection, counts_col: Collection,
+                 st: Doc) -> tuple[list[str], list[str], list[Doc]]:
+    """The count sheet of a stock take: every item in the groups it covers,
+    in shelf order (by location, then name), less those already counted.
+
+    Returns the names in scope, the names still to count, and the rows still
+    to count. Shared by the page and its downloads.
+    """
+    in_scope = set(_scope_groups(st))
+    sheet_docs = sorted((m for m in medications.find(
+        _active(), {'_id': 0, 'name': 1, 'balance': 1, 'code': 1,
+                    'expiry_date': 1, 'batch': 1, 'location': 1, 'batches': 1,
+                    'category': 1, 'schedule': 1})
+        if _count_group(m) in in_scope), key=_shelf_key)
+    med_names = [m['name'] for m in sheet_docs]
+    # Items already counted in THIS stock take drop off the sheet, so the
+    # list shrinks as the work is done and nothing is counted twice by
+    # accident.
+    done = set(counts_col.distinct(
+        'med_name', {'stock_take_id': str(st['_id']), 'counted': {'$ne': None}}))
+    uncounted = [m for m in med_names if m not in done]
+    sheet = [{'name': m['name'], 'code': m.get('code') or '', 'balance': m.get('balance', 0),
+              'expiry': _expiry_iso(m.get('expiry_date')),
+              'batch': (m.get('batch') or '').strip(),
+              'location': (m.get('location') or '').strip(),
+              'group': _count_group(m),
+              # The batches on hand, earliest first. An item with more than
+              # one has a row per batch on the downloaded sheet.
+              'batches': _sheet_batches(m)}
+             for m in sheet_docs if m['name'] not in done]
+    return med_names, uncounted, sheet
+
+
+def _sheet_batches(med: Doc) -> list[Doc]:
+    """An item's batches on hand, earliest expiry first, for the count sheet."""
+    return [{'batch': b.get('batch') or '', 'expiry': b.get('expiry') or '',
+             'qty': b.get('qty'), 'pending': bool(b.get('pending'))}
+            for b in sorted(_bt.live(_bt.batches_of(med)),
+                            key=lambda b: (_bt.parse_expiry(b.get('expiry')) or date.max))]
+
+
+app.jinja_env.filters['on_hand_batches'] = _sheet_batches
+
+
+def _sheet_lines(row: Doc) -> list[Doc]:
+    """The lines one item takes on the downloaded count sheet: one per batch
+    when it has more than one on hand, otherwise one."""
+    if len(row.get('batches') or []) > 1:
+        return [{'balance': b['qty'], 'expiry': b['expiry'], 'batch': b['batch']}
+                for b in row['batches']]
+    return [{'balance': row['balance'], 'expiry': row['expiry'], 'batch': row['batch']}]
+
+
+COUNT_UPLOAD_COLUMNS = ['med', 'code', 'counted', 'qty', 'expiry', 'batch', 'note', 'location']
+COUNT_UPLOAD_NEEDS = [['med', 'code'], ['counted', 'qty', 'expiry', 'batch', 'location']]
+
+
+def _read_count_rows(medications: Collection, st: Doc, table: Doc) -> Doc:
+    """The entries on a filled-in count sheet, matched to items.
+
+    Returns {'filled': {name: entry}, 'unknown', 'guesses', 'bad', 'outside'}.
+    An entry holds counted ('' when not counted), expiry, batch, note,
+    location and guessed. Rows sent back as they came (nothing
+    counted, details as on file) are not entries.
+    """
+    cols = table['cols']
+    active_meds = list(medications.find(_active(), {
+        '_id': 0, 'name': 1, 'code': 1, 'expiry_date': 1, 'batch': 1, 'location': 1,
+        'category': 1, 'schedule': 1, 'balance': 1, 'batches': 1}))
+    meds_by_name = {m['name']: m for m in active_meds}
+    match = _med_matcher([m['name'] for m in active_meds])
+    # The downloaded sheet carries each item's code. A code is the surest
+    # match - it holds even if the name was corrected after the sheet was
+    # printed - so it is tried first.
+    by_code = {m['code']: m['name'] for m in active_meds if m.get('code')}
+    in_scope = set(_scope_groups(st))
+    unknown, guesses, bad, outside = [], [], [], []
+    # Every row read first, by item: an item with several batches comes back
+    # as several rows, one per batch.
+    by_item: dict[str, list[Doc]] = {}
+    for r in table['rows']:
+        raw = str(_cell(r, cols, 'med') or '').strip()
+        code_cell = _clean_code(_cell(r, cols, 'code'))
+        if not raw and not code_cell:
+            continue
+        sugg: list[str] = []
+        if code_cell in by_code:
+            name, guessed = by_code[code_cell], False
+        else:
+            name, sugg, guessed = match(raw)
+        if not name:
+            unknown.append((raw or code_cell) + (f' (did you mean {sugg[0]}?)' if sugg else ''))
+            continue
+        on_file = meds_by_name.get(name) or {}
+        if _count_group(on_file) not in in_scope:
+            outside.append(name)
+            continue
+        if guessed and name not in by_item:
+            guesses.append(f'"{raw}" as {name}')
+        cv = _cell_num(_cell(r, cols, 'counted'))
+        if cv is None:
+            cv = _cell_num(_cell(r, cols, 'qty'))
+        exp, bad_date = _checklist_date(_cell(r, cols, 'expiry'))
+        if bad_date:
+            bad.append(f'{name}: {bad_date}')
+        if cv is not None and (cv < 0 or not float(cv).is_integer()):
+            bad.append(f'{name}: count "{cv:g}" is not a whole number')
+            cv = None
+        batch = str(_cell(r, cols, 'batch') or '').strip()
+        if batch.lower() in UPLOAD_BLANKS:
+            batch = ''      # a dash in the sheet means "none"
+        note = str(_cell(r, cols, 'note') or '').strip()
+        if note.lower() in UPLOAD_BLANKS:
+            note = ''
+        # A blank location leaves what is on file alone.
+        loc = _clean_location(_cell(r, cols, 'location')) if 'location' in cols else ''
+        if loc == (on_file.get('location') or ''):
+            loc = ''
+        by_item.setdefault(name, []).append({'cv': cv, 'exp': exp or '', 'batch': batch, 'note': note,
+                                             'loc': loc, 'guessed': guessed})
+    filled: dict[str, Doc] = {}
+    for name, recs in by_item.items():
+        on_file = meds_by_name.get(name) or {}
+        loc = next((x['loc'] for x in recs if x['loc']), '')
+        notes = '; '.join(dict.fromkeys(x['note'] for x in recs if x['note']))
+        guessed = any(x['guessed'] for x in recs)
+        if len(recs) > 1:
+            # Counted batch by batch. Each counted row sets its batch; a
+            # batch left blank stays as it is on file.
+            rows = [{'batch': x['batch'], 'expiry': x['exp'], 'qty': int(x['cv'])}
+                    for x in recs if x['cv'] is not None]
+            if not rows and not loc:
+                continue
+            entry: Doc = {'counted': '', 'expiry': '', 'batch': '', 'note': notes,
+                          'location': loc, 'guessed': guessed}
+            if rows:
+                trial = _bt.counted(_bt.batches_of(on_file), [dict(x) for x in rows])
+                entry['counted'] = int(sum(_bt._num(b.get('qty')) for b in _bt.live(trial)))
+                entry['batch_rows'] = rows
+            filled[name] = entry
+            continue
+        x = recs[0]
+        exp, batch, cv = x['exp'], x['batch'], x['cv']
+        # The downloaded sheet carries what is on file; sent back unchanged,
+        # that is not an entry.
+        if exp and exp == _expiry_iso(on_file.get('expiry_date')):
+            exp = ''
+        if batch and batch == (on_file.get('batch') or '').strip():
+            batch = ''
+        if cv is None and not exp and not batch and not loc:
+            continue
+        filled[name] = {'counted': '' if cv is None else int(cv),
+                        'expiry': exp or '', 'batch': batch, 'note': x['note'],
+                        'location': loc, 'guessed': guessed}
+    return {'filled': filled, 'unknown': unknown, 'guesses': guesses, 'bad': bad,
+            'outside': outside}
+
+
+def _stage_count_upload(db: Any, medications: Collection, login: str | None, st: Doc,
+                        table: Doc) -> str:
+    """Read a filled-in count sheet into the stock take's waiting figures.
+
+    Nothing is posted: the figures fill the sheet on the page for checking,
+    and Post Counts (or Post Uploaded Counts) posts them. Used by the upload
+    on the page. Returns the message to show.
+
+    Besides counts, expiry and batch, a sheet may carry a shelf location,
+    which is saved to the item when the counts are posted.
+    """
+    got = _read_count_rows(medications, st, table)
+    filled, unknown, guesses, bad, outside = (got['filled'], got['unknown'], got['guesses'],
+                                              got['bad'], got['outside'])
+    # Sheets come one shelf group at a time, so a second upload adds to what
+    # is already waiting instead of replacing it. The same item uploaded
+    # again takes the newer figure.
+    before = _draft_get(db, login, 'stock_take', str(st['_id'])) or {}
+    kept = {r['name']: r for r in before.get('rows') or []}
+    kept.update({k: {'name': k, **v} for k, v in filled.items()})
+    old_meta = before.get('meta') or {}
+    sheets = [x for x in (old_meta.get('sheets') or
+                          ([old_meta['sheet']] if old_meta.get('sheet') else []))
+              if x != table['sheet']] + [table['sheet']]
+    _draft_put(db, login, 'stock_take', str(st['_id']), list(kept.values()),
+               {'sheet': ', '.join(sheets), 'sheets': sheets,
+                'unknown': (old_meta.get('unknown') or []) + unknown,
+                'guesses': (old_meta.get('guesses') or []) + guesses,
+                'bad': (old_meta.get('bad') or []) + bad})
+    msg = (f'{len(filled)} row(s) of the sheet filled from "{table["sheet"]}". '
+           + (f'{len(kept)} uploaded row(s) are now waiting in all. '
+              if len(kept) > len(filled) else '') +
+           'Nothing has been posted yet - check the highlighted rows, then '
+           'press Post Counts.')
+    if guesses:
+        msg += ' Matched by a close spelling, check them: ' + _brief(guesses, 3) + '.'
+    if unknown:
+        msg += ' Not on the medication list, left out: ' + _brief(unknown, 3) + '.'
+    if outside:
+        msg += (f' Not in the groups this stock take covers ({_scope_label(st).lower()}), '
+                'left out: ' + _brief(outside, 3) + '.')
+    if bad:
+        msg += ' Not read: ' + _brief(bad, 3) + '.'
+    return msg
+
+
+
+def _apply_shelf_details(medications: Collection, rows: list[Doc], st: Doc) -> int:
+    """Save the shelf locations an uploaded count sheet carried.
+
+    Not stock: nothing moves, so one bulk write and one audit line.
+    """
+    ops: list[Any] = []
+    said = []
+    for r in rows:
+        if r.get('location'):
+            ops.append(UpdateOne({'name': r['name']}, {'$set': {'location': r['location']}}))
+            said.append(f"{r['name']}: {r['location']}")
+    if ops:
+        medications.bulk_write(ops, ordered=False)
+        write_audit_entry('UPDATE', 'medication', f"{st['reference']} / {len(ops)} item(s)",
+                          'shelf locations from the count sheet: ' + _brief(said, 10))
+    return len(ops)
+
+
 def _by_name(docs: Iterable[Doc]) -> Docs:
     """Sort medication documents the way a human reads a list."""
     return sorted(docs, key=lambda d: _name_key(d.get('name')))
@@ -3295,6 +3997,7 @@ def edit_loss() -> ResponseReturnValue:
         if delta:
             db['medications'].update_one({'name': med_name},
                                          {'$inc': {'balance': -delta}})
+            _sync_batches(db['medications'], med_name)
         db['transactions'].update_one(
             {'_id': tx['_id']},
             {'$set': {'quantity': -new_qty, 'price': new_price,
@@ -3360,6 +4063,8 @@ def remove_expired() -> ResponseReturnValue:
 
         price = med.get('price', 0) or 0
         db['medications'].update_one({'name': med_name}, {'$inc': {'balance': -quantity}})
+        _sync_batches(db['medications'], med_name,
+                      lambda bl: _bt.consume_expired(bl, quantity, date.today()), moved=-quantity)
         # Its own transaction type: this is stock leaving the shelf, but it is
         # neither consumption nor a counting error, and every report that
         # back-calculates a balance has to unwind it as its own thing.
@@ -3436,6 +4141,9 @@ def remove_expired_bulk() -> ResponseReturnValue:
             price = med.get('price', 0) or 0
             db['medications'].update_one({'name': med_name},
                                          {'$inc': {'balance': -quantity}})
+            _sync_batches(db['medications'], med_name,
+                          lambda bl, q=quantity: _bt.consume_expired(bl, q, date.today()),
+                          moved=-quantity)
             db['transactions'].insert_one({
                 'type': 'expiry_removal',
                 'med_name': med_name,
@@ -3499,6 +4207,10 @@ def correct_expiry() -> ResponseReturnValue:
             return redirect(url_for('reports', report_type=report_type))
         db['medications'].update_one({'name': med_name},
                                      {'$set': {'expiry_date': new_date}})
+        # The date shown is the earliest batch's, so that is the batch it
+        # corrects.
+        _sync_batches(db['medications'], med_name,
+                      lambda bl: _bt.relabel_earliest(bl, None, new_date))
         write_audit_entry('UPDATE', 'medication', med_name,
                           f'expiry date corrected: {old_date} -> {new_date}')
         flash(f'{med_name}: expiry date corrected from {old_date} to {new_date}. '
@@ -3506,6 +4218,77 @@ def correct_expiry() -> ResponseReturnValue:
     except ServerSelectionTimeoutError:
         flash('Database connection failed. Please try again later.')
     return redirect(url_for('reports', report_type=report_type))
+
+
+OUT_OF_STOCK_BANDS = [            # (upper limit in months, label), in order
+    (1, 'Under 1 month'),
+    (3, '1 to 3 months'),
+    (6, '3 to 6 months'),
+    (12, '6 to 12 months'),
+    (None, 'Over 12 months'),
+]
+NEVER_IN_STOCK = 'Never in stock on record'
+
+
+def _months_before(day: Any, n: int) -> Any:
+    """The same date n calendar months earlier (31 May less 3 -> 28/29 Feb)."""
+    y, m = day.year, day.month - n
+    while m < 1:
+        m, y = m + 12, y - 1
+    return day.replace(year=y, month=m, day=min(day.day, calendar.monthrange(y, m)[1]))
+
+
+def _out_of_stock_ages(transactions: Collection, items: Docs, end_dt: datetime | None,
+                       report_date: Any) -> Docs:
+    """How long each item on the Out of Stock List has been out, grouped.
+
+    For each item, the ledger is walked back from the report date to the
+    last entry that took the balance from something to zero: that is when it
+    ran out. An item with no such entry has never had stock on record. The
+    list comes back grouped (under 1 month, 1-3, 3-6, 6-12, over 12, never),
+    longest out first within each group, each item carrying out_since,
+    months_out and out_band.
+    """
+    if not items:
+        return items
+    if end_dt is None:
+        end_dt = datetime.utcnow()
+    cutoff = end_dt.astimezone(timezone.utc).replace(tzinfo=None) if end_dt.tzinfo else end_dt
+    by_med: defaultdict[str, list[Doc]] = defaultdict(list)
+    for t in transactions.find(
+            {'med_name': {'$in': [m['name'] for m in items]}, 'timestamp': {'$lte': cutoff},
+             'type': {'$in': list(CONTROLLED_DIRECTION)}},
+            {'_id': 0, 'med_name': 1, 'type': 1, 'quantity': 1, 'timestamp': 1}):
+        by_med[t.get('med_name', '')].append(t)
+    order = {label: i for i, (_, label) in enumerate(OUT_OF_STOCK_BANDS)}
+    order[NEVER_IN_STOCK] = len(order)
+    for m in items:
+        bal = 0.0                                     # out of stock on the report date
+        since: datetime | None = None
+        for t in sorted(by_med.get(m['name'], []), key=lambda t: t['timestamp'], reverse=True):
+            before = bal - _tx_effect(t)
+            if before > 0:                            # this entry emptied the shelf
+                since = t['timestamp']
+                break
+            bal = before
+        m['_since'] = since
+        if since is None:
+            m['out_since'], m['months_out'], m['out_band'] = '-', '-', NEVER_IN_STOCK
+            m['_days_out'] = 10 ** 6
+            continue
+        since_day = datetime.strptime(to_local(since, '%Y-%m-%d'), '%Y-%m-%d').date()
+        days = max(0, (report_date - since_day).days)
+        m['out_since'] = to_local(since, '%Y-%m-%d')
+        m['months_out'] = f'{days / 30.44:.1f}'
+        m['_days_out'] = days
+        m['_since_day'] = since_day
+        # By calendar months, counted back from the report date: out since
+        # 24 August is "1 to 3 months" on 24 November, and over 3 months from
+        # the next day - the same rule the dashboard uses to leave items out.
+        m['out_band'] = next(label for limit, label in OUT_OF_STOCK_BANDS
+                             if limit is None or since_day >= _months_before(report_date, limit))
+    items.sort(key=lambda m: (order[m['out_band']], -m['_days_out'], m['name']))
+    return items
 
 
 @app.route('/reports', methods=['GET', 'POST'])
@@ -3656,6 +4439,13 @@ def reports() -> ResponseReturnValue:
                             med_copy = med.copy()
                             med_copy['balance'] = balance_at_date
                             med_copy['status']  = status
+                            # By batch: what of it has expired (the quantity
+                            # offered for writing off), and the batches on hand.
+                            bl = _bt.batches_of(med)
+                            med_copy['expired_qty'] = _bt._int_if_whole(
+                                min(balance_at_date, _bt.expired_qty(bl, report_date))) or balance_at_date
+                            med_copy['batch_line'] = (_bt.summary_line(bl)
+                                                      if len(_bt.live(bl)) > 1 else '')
                             stock_data.append(med_copy)
 
                         if report_type == 'stock_on_hand':
@@ -3668,6 +4458,7 @@ def reports() -> ResponseReturnValue:
                             report_title = f'Near Expired Drug List as of {end_date}'
                         elif report_type == 'out_of_stock_list':
                             stock_data   = [m for m in stock_data if m['status'] == 'out-of-stock']
+                            stock_data   = _out_of_stock_ages(transactions, stock_data, end_dt, report_date)
                             report_title = f'Out of Stock List as of {end_date}'
 
                     elif report_type == 'inventory':
@@ -4351,6 +5142,9 @@ def reports() -> ResponseReturnValue:
             'reports.html',
             report_type=report_type, report_data=report_data,
             receive_list=receive_list, stock_data=stock_data,
+            oos_bands=({label: n for label in [b for _, b in OUT_OF_STOCK_BANDS] + [NEVER_IN_STOCK]
+                        if (n := sum(1 for m in stock_data if m.get('out_band') == label))}
+                       if report_type == 'out_of_stock_list' else {}),
             controlled_register=controlled_register, order_request=order_request,
             category=cat, category_label=cat_label,
             monthly=monthly, writeoffs=writeoffs, writeoff_totals=writeoff_totals,
@@ -4752,7 +5546,8 @@ CSV_REPORTS = {
         ('name', 'Medication'), ('balance', 'Balance'),
         ('expiry_date', 'Expiry Date'), ('batch', 'Batch'), ('price', 'Unit Price')]),
     'out_of_stock_list': ('Out of Stock', 'stock_data', [
-        ('name', 'Medication'), ('balance', 'Balance'),
+        ('name', 'Medication'), ('balance', 'Balance'), ('out_band', 'Out of Stock For'),
+        ('out_since', 'Out Since'), ('months_out', 'Months Out'),
         ('expiry_date', 'Expiry Date'), ('batch', 'Batch')]),
     'expiry_writeoffs': ('Losses', 'writeoffs', [
         ('date', 'Date'), ('med_name', 'Item Description'), ('quantity', 'Qty'),
@@ -5315,6 +6110,11 @@ UPLOAD_HEADINGS: dict[str, list[str]] = {
     'schedule': ['schedule', 'controlled'],
     'opening': ['opening balance', 'opening stock', 'initial balance', 'stock on hand'],
     'code': ['code', 'product code', 'med code', 'nmc code'],
+    # The supplier's own number for the item, on an invoice: kept per supplier.
+    'supplier_code': ['supplier code', 'item code', 'stock code', 'nappi', 'nappi code',
+                      'cat no', 'catalogue no', 'catalog no', 'article no', 'article code',
+                      'supplier item code', 'ref', 'ref no'],
+    'location': ['location', 'shelf', 'shelf location', 'bin', 'bin location', 'place'],
     # The shop's own columns for a list of new items.
     'sell': ['selling price', 'selling price m', 'sell price', 'customer price',
              'customer price m', 'customer price each single unit m', 'retail price',
@@ -5581,6 +6381,18 @@ def _xlsx_download(filename: str, title: str, headings: list[str], rows: list[li
                                     'spreadsheetml.sheet')
     resp.headers['Content-Disposition'] = f'attachment; filename="{filename}"'
     return resp
+
+
+# "Not found" warnings (a medication or transaction that could not be found)
+# stay open until an admin marks them resolved on the audit log.
+NOT_FOUND_OPEN: Query = {'warning_type': {'$regex': '_not_found$'}, 'resolved': {'$ne': True}}
+
+
+def _unresolved_not_found_count() -> int:
+    try:
+        return get_mongo_client()[DB_NAME]['app_warnings'].count_documents(NOT_FOUND_OPEN)
+    except Exception:
+        return 0
 
 
 def _upload_rows_for_list(upload: Any, names: list[str]) -> Doc:
@@ -6069,7 +6881,8 @@ def _controlled_delta(tx: Doc) -> float:
 # they have their own small log (/meeting-log) and are counted from there.
 # -----------------------------------------------------------------------
 STOCKOUT_OBJECTIVE_PCT = 10.0       # no more than 10% of items out of stock
-STOCKOUT_DORMANT_MONTHS = 6         # at zero longer than this: left out of the rate
+EXPIRY_TARGET_PER_YEAR = 2000.0     # expired stock written off: no more than M2,000 a year
+STOCKOUT_DORMANT_MONTHS = 3         # at zero longer than this: left out of the rate
 FULL_COUNTS_PER_YEAR = 2            # two full stock counts a year, one per half
 # A stock take is a FULL count when it counted at least this share of the
 # items on the books; anything less is a spot or partial count.
@@ -6085,82 +6898,47 @@ def _local_month_bounds(y: int, m: int) -> tuple[datetime, datetime]:
     return start - off, end - off
 
 
-def _meeting_month_choices(n: int = 12) -> list[tuple[str, str]]:
-    """('YYYY-MM', 'November 2026') for the last n months, newest first."""
-    today = local_now()
-    y, m = today.year, today.month
-    out = []
-    for _ in range(n):
-        out.append((f'{y:04d}-{m:02d}', datetime(y, m, 1).strftime('%B %Y')))
-        m -= 1
-        if m == 0:
-            m, y = 12, y - 1
-    return out
-
-
-def _default_meeting_month() -> str:
-    """The month a meeting reports on: the last COMPLETE month. A meeting
-    early in December reports on November, which is what the agenda means."""
-    t = local_now()
-    y, m = (t.year, t.month - 1) if t.month > 1 else (t.year - 1, 12)
-    return f'{y:04d}-{m:02d}'
-
-
 def _tx_effect(tx: Doc) -> float:
     """What one transaction did to the shelf balance, signed. Direction comes
     from the type, never the stored sign (see CONTROLLED_DIRECTION)."""
-    kind = tx.get('type')
+    kind = str(tx.get('type') or '')
     qty = tx.get('quantity', 0) or 0
     if kind == 'adjustment':
         return qty
     return CONTROLLED_DIRECTION.get(kind, 0) * abs(qty)
 
 
-def _meeting_kpis(db: Any, y: int, m: int, cat: str) -> Doc:
-    start, end = _local_month_bounds(y, m)
+def _meeting_kpis(db: Any, cat: str, today: datetime | None = None) -> Doc:
+    """The staff meeting's pharmacy indicators, for the YEAR TO DATE:
+    1 January (pharmacy time) to now. today, in pharmacy time, is for tests."""
+    now_local = today or local_now()
+    y, m = now_local.year, now_local.month
+    start, _ = _local_month_bounds(y, 1)
+    end = now_local - timedelta(hours=PHARMACY_UTC_OFFSET_HOURS) + timedelta(seconds=1)
     meds = _by_name(db['medications'].find(_active(_category_filter(cat)),
                                            {'_id': 0, 'name': 1, 'balance': 1}))
     names = [d.get('name', '') for d in meds]
 
-    # --- 1. Stock-out: did the balance touch zero at ANY point? ----------
-    # Start from today's balance, undo everything after the month to get the
-    # closing balance, then walk backwards. The lowest point inside the month
-    # is what the shelf got down to.
-    #
-    # An item that has sat at zero for more than six months is no longer a
-    # stock-out to be managed — it is dormant or discontinued — so it is left
-    # out of the rate entirely, from both the items counted and the items
-    # tracked, and listed separately. The walk therefore goes back to the
-    # start of the six months ending with the chosen month.
-    dy, dm = y, m - (STOCKOUT_DORMANT_MONTHS - 1)
-    while dm < 1:
-        dm, dy = dm + 12, dy - 1
-    dormant_from, _ = _local_month_bounds(dy, dm)
-    txs_by_med: defaultdict[str, list[Doc]] = defaultdict(list)
-    for tx in db['transactions'].find(
-            {'timestamp': {'$gte': min(start, dormant_from)}, 'med_name': {'$in': names},
-             'type': {'$in': list(CONTROLLED_DIRECTION)}},
-            {'_id': 0, 'med_name': 1, 'type': 1, 'quantity': 1, 'timestamp': 1}):
-        txs_by_med[tx.get('med_name', '')].append(tx)
-
-    stocked_out, dormant = [], []
-    for d in meds:
-        name = d.get('name', '')
-        bal = d.get('balance', 0) or 0
-        txs = txs_by_med.get(name, [])
-        bal -= sum(_tx_effect(t) for t in txs if t['timestamp'] >= end)
-        closing = bal
-        lowest = highest = bal
-        for t in sorted((t for t in txs if t['timestamp'] < end),
-                        key=lambda t: t['timestamp'], reverse=True):
-            bal -= _tx_effect(t)                      # balance before t
-            if t['timestamp'] >= start:
-                lowest = min(lowest, bal)
-            highest = max(highest, bal)
-        if highest <= 0:                              # zero the whole six months
-            dormant.append(name)
-        elif lowest <= 0:
-            stocked_out.append({'med_name': name, 'zero_at_end': closing <= 0})
+    # --- 1. Stock-out: what is out of stock today ---------------------------
+    # The items at zero now, as on the Out of Stock List. An item that has
+    # been out for more than three months is no longer a stock-out to be
+    # managed — it is dormant or discontinued, or was never stocked — so it is
+    # left out of the rate entirely, from both the items counted and the items
+    # tracked, and listed separately. The three months run back from today to
+    # the same date (24 November -> 24 August).
+    dormant_before = _months_before(now_local.date(), STOCKOUT_DORMANT_MONTHS)
+    out_now = _out_of_stock_ages(
+        db['transactions'], [{'name': d.get('name', '')} for d in meds if (d.get('balance', 0) or 0) <= 0],
+        end, now_local.date())
+    stocked_out: list[Doc] = []
+    dormant: list[str] = []
+    for o in out_now:
+        if o['_since'] is None or o['_since_day'] < dormant_before:
+            dormant.append(o['name'])
+        else:
+            stocked_out.append({'med_name': o['name'], 'out_since': to_local(o['_since'], '%d %b'),
+                                'months_out': o['months_out']})
+    dormant.sort()
     tracked = len(meds) - len(dormant)
     so_pct = (len(stocked_out) / tracked * 100) if tracked else None
 
@@ -6177,30 +6955,55 @@ def _meeting_kpis(db: Any, y: int, m: int, cat: str) -> Doc:
     expired_value = sum(by_med.values())
 
     # --- 3. Full stock counts, year to date --------------------------------
-    # Two a year, so a single month says little: count every stock take closed
-    # from 1 January to the end of the chosen month, and call it full only if
-    # it covered most of the items on the books (all categories).
-    year_start, _ = _local_month_bounds(y, 1)
+    # Every stock take closed since 1 January, called full only if it covered
+    # most of the items on the books (all categories). One still open is
+    # named, so a count in progress is not mistaken for a missing one.
+    #
+    # Full counts must be at least a month apart to count: one closed within
+    # a month of the last full count that counted (a recount, or a count
+    # finished in two parts) is listed but not counted. The last full count of
+    # December is looked at too, so a count early in January a few weeks
+    # after it does not count either.
+    year_start = start
     on_books = db['medications'].count_documents(_active()) or 1
-    full_counts, partial_counts = [], []
+    full_counts: list[Doc] = []
+    partial_counts: list[Doc] = []
+    too_soon: list[Doc] = []
+    last_counted: Any = None                  # local date of the last full count that counted
     for st in db['stock_takes'].find(
-            {'status': 'closed', 'closed_at': {'$gte': year_start, '$lt': end}},
+            {'status': 'closed', 'closed_at': {'$gte': year_start - timedelta(days=31), '$lt': end}},
             {'reference': 1, 'closed_at': 1}).sort('closed_at', 1):
         counted = len(db['stock_take_counts'].distinct(
             'med_name', {'stock_take_id': str(st['_id']), 'counted': {'$ne': None}}))
         cover = counted / on_books * 100
+        closed_day = datetime.strptime(to_local(st.get('closed_at'), '%Y-%m-%d'), '%Y-%m-%d').date()
         entry = {'reference': st.get('reference'), 'coverage': f'{min(cover, 100):.0f}%',
                  'closed': to_local(st.get('closed_at'), '%d %b')}
-        (full_counts if cover >= FULL_COUNT_COVERAGE_PCT else partial_counts).append(entry)
+        is_full = cover >= FULL_COUNT_COVERAGE_PCT
+        apart = last_counted is None or last_counted <= _months_before(closed_day, 1)
+        if st['closed_at'] < year_start:              # last year: only sets the spacing
+            if is_full and apart:
+                last_counted = closed_day
+            continue
+        if not is_full:
+            partial_counts.append(entry)
+        elif apart:
+            full_counts.append(entry)
+            last_counted = closed_day
+        else:
+            entry['after'] = last_counted.strftime('%d %b')
+            too_soon.append(entry)
     # Due by now: one by the end of June, two by the end of December.
     st_due = m * FULL_COUNTS_PER_YEAR // 12
+    st_open = [{'reference': o.get('reference'), 'opened': to_local(o.get('started_at'), '%d %b')}
+               for o in db['stock_takes'].find({'status': 'open'}, {'reference': 1, 'started_at': 1})]
 
     # --- 4. Medication errors -------------------------------------------------
     errors = list(db['medication_errors'].find({'date': {'$gte': start, '$lt': end}}))
     err_types = Counter(e.get('error_type', 'Other') for e in errors)
 
     return {
-        'label': datetime(y, m, 1).strftime('%B %Y'),
+        'label': f"1 January to {now_local.strftime('%d %B %Y').lstrip('0')}",
         'tracked': tracked,
         'stocked_out': stocked_out,
         'dormant': dormant, 'dormant_months': STOCKOUT_DORMANT_MONTHS,
@@ -6210,11 +7013,17 @@ def _meeting_kpis(db: Any, y: int, m: int, cat: str) -> Doc:
         'expired_items': len(by_med),
         'expired_lines': len(expired_lines),
         'expired_value': f'M{expired_value:,.2f}',
+        'expired_target': f'M{EXPIRY_TARGET_PER_YEAR:,.0f}',
+        'expired_met': expired_value <= EXPIRY_TARGET_PER_YEAR,
+        'expired_left': (f'M{EXPIRY_TARGET_PER_YEAR - expired_value:,.2f} of the year\'s allowance left'
+                         if expired_value <= EXPIRY_TARGET_PER_YEAR
+                         else f'M{expired_value - EXPIRY_TARGET_PER_YEAR:,.2f} over'),
         'expired_by_med': sorted(by_med.items(), key=lambda kv: -kv[1])[:10],
         'year': y,
         'st_done': len(full_counts), 'st_expected': FULL_COUNTS_PER_YEAR,
         'st_due': st_due, 'st_on_track': len(full_counts) >= st_due,
-        'st_full': full_counts, 'st_partial': partial_counts,
+        'st_full': full_counts, 'st_partial': partial_counts, 'st_open': st_open,
+        'st_too_soon': too_soon,
         'st_coverage_rule': f'{FULL_COUNT_COVERAGE_PCT:g}%',
         'errors': len(errors),
         'error_types': sorted(err_types.items(), key=lambda kv: -kv[1]),
@@ -6571,15 +7380,11 @@ def dashboard() -> ResponseReturnValue:
                 key=lambda n: -n['value']
             )[:25]
 
-        kpi_month = request.args.get('kpi_month') or _default_meeting_month()
-        kpi_choices = _meeting_month_choices()
-        if kpi_month not in [c[0] for c in kpi_choices]:
-            kpi_month = _default_meeting_month()
-        kpis = _meeting_kpis(db, int(kpi_month[:4]), int(kpi_month[5:]), cat)
+        kpis = _meeting_kpis(db, cat)
 
         return render_template(
             'dashboard.html', nav_links=get_nav_links(), message=message,
-            kpis=kpis, kpi_month=kpi_month, kpi_choices=kpi_choices,
+            kpis=kpis,
             is_admin=is_admin, month_labels=month_labels, months_back=months_back,
             month_choices=DASHBOARD_MONTH_CHOICES, sort_by=sort_by, limit=limit,
             search=search, category=cat, category_label=CATEGORY_LABELS[cat],
@@ -6704,11 +7509,19 @@ def stock_take() -> ResponseReturnValue:
                 if stock_takes.find_one({'status': 'open'}):
                     flash('A stock take is already open. Continue or close it first.')
                     return redirect(url_for('stock_take'))
+                every = [g for g, _ in COUNT_GROUPS]
+                chosen = [g for g in request.form.getlist('groups') if g in every]
+                if 'groups_shown' in request.form and not chosen:
+                    flash('Choose at least one group to count.')
+                    return redirect(url_for('stock_take'))
+                scope: Doc = ({'groups': [g for g in every if g in chosen]}
+                              if chosen and len(set(chosen)) < len(every) else {})
                 reference = f"ST-{datetime.utcnow().strftime('%Y%m%d')}-{uuid4().hex[:4].upper()}"
                 try:
                     new_id = stock_takes.insert_one({
                         'reference': reference,
                         'status': 'open',
+                        **scope,
                         'note': (request.form.get('note') or '').strip(),
                         'started_by': current_user,
                         'started_at': datetime.utcnow(),
@@ -6719,8 +7532,9 @@ def stock_take() -> ResponseReturnValue:
                     flash('Could not generate a unique reference. Please try again.')
                     return redirect(url_for('stock_take'))
                 write_audit_entry('CREATE', 'stock_take', reference,
-                                  f"Stock take {reference} opened by {current_user}")
-                flash(f'Stock take {reference} opened.')
+                                  f"Stock take {reference} opened by {current_user}"
+                                  f" for {_scope_label(scope)}")
+                flash(f'Stock take {reference} opened for {_scope_label(scope).lower()}.')
                 return redirect(url_for('stock_take', stock_take_id=str(new_id)))
 
             # --- Post a whole count sheet at once -------------------------
@@ -6735,92 +7549,13 @@ def stock_take() -> ResponseReturnValue:
                     flash('The uploaded counts were cleared from the sheet. Nothing was posted.')
                     return redirect(url_for('stock_take', stock_take_id=str(st['_id'])))
                 try:
-                    table = _find_table(_read_upload(_uploaded('sheet')),
-                                        ['med', 'code', 'counted', 'qty', 'expiry', 'batch', 'note'],
-                                        [['med'], ['counted', 'qty', 'expiry', 'batch']])
+                    table = _find_table(_read_upload(_uploaded('sheet')), COUNT_UPLOAD_COLUMNS,
+                                        COUNT_UPLOAD_NEEDS)
                 except ValueError as e:
                     flash(f'The count sheet could not be read: {e}.')
                     return redirect(url_for('stock_take', stock_take_id=str(st['_id']),
                                             _anchor='upload'))
-                cols = table['cols']
-                active_meds = list(medications.find(_active(), {'_id': 0, 'name': 1, 'code': 1}))
-                match = _med_matcher([m['name'] for m in active_meds])
-                # The downloaded sheet carries each item's code. A code is the
-                # surest match - it holds even if the name was corrected after
-                # the sheet was printed - so it is tried first.
-                by_code = {m['code']: m['name'] for m in active_meds if m.get('code')}
-                filled: dict[str, Doc] = {}
-                unknown, guesses, bad = [], [], []
-                for r in table['rows']:
-                    raw = str(_cell(r, cols, 'med') or '').strip()
-                    code_cell = _clean_code(_cell(r, cols, 'code'))
-                    if not raw and not code_cell:
-                        continue
-                    sugg: list[str] = []
-                    if code_cell in by_code:
-                        name, guessed = by_code[code_cell], False
-                    else:
-                        name, sugg, guessed = match(raw)
-                    if not name:
-                        unknown.append(raw + (f' (did you mean {sugg[0]}?)' if sugg else ''))
-                        continue
-                    if guessed:
-                        guesses.append(f'"{raw}" as {name}')
-                    cv = _cell_num(_cell(r, cols, 'counted'))
-                    if cv is None:
-                        cv = _cell_num(_cell(r, cols, 'qty'))
-                    exp, bad_date = _checklist_date(_cell(r, cols, 'expiry'))
-                    if bad_date:
-                        bad.append(f'{name}: {bad_date}')
-                    if cv is not None and (cv < 0 or not float(cv).is_integer()):
-                        bad.append(f'{name}: count "{cv:g}" is not a whole number')
-                        cv = None
-                    batch = str(_cell(r, cols, 'batch') or '').strip()
-                    if batch.lower() in UPLOAD_BLANKS:
-                        batch = ''      # a dash in the sheet means "none"
-                    note = str(_cell(r, cols, 'note') or '').strip()
-                    if note.lower() in UPLOAD_BLANKS:
-                        note = ''
-                    # The downloaded sheet carries what is on file; sent back
-                    # unchanged, that is not an entry.
-                    on_file = medications.find_one({'name': name},
-                                                   {'_id': 0, 'expiry_date': 1, 'batch': 1}) or {}
-                    if exp and exp == _expiry_iso(on_file.get('expiry_date')):
-                        exp = None
-                    if batch and batch == (on_file.get('batch') or '').strip():
-                        batch = ''
-                    if cv is None and not exp and not batch:
-                        continue
-                    filled[name] = {'counted': '' if cv is None else int(cv),
-                                    'expiry': exp or '', 'batch': batch, 'note': note,
-                                    'guessed': guessed}
-                # Sheets come one shelf group at a time, so a second upload
-                # adds to what is already waiting instead of replacing it.
-                # The same item uploaded again takes the newer figure.
-                before = _draft_get(db, login, 'stock_take', str(st['_id'])) or {}
-                kept = {r['name']: r for r in before.get('rows') or []}
-                kept.update({k: {'name': k, **v} for k, v in filled.items()})
-                old_meta = before.get('meta') or {}
-                sheets = [x for x in (old_meta.get('sheets') or
-                                      ([old_meta['sheet']] if old_meta.get('sheet') else []))
-                          if x != table['sheet']] + [table['sheet']]
-                _draft_put(db, login, 'stock_take', str(st['_id']), list(kept.values()),
-                           {'sheet': ', '.join(sheets), 'sheets': sheets,
-                            'unknown': (old_meta.get('unknown') or []) + unknown,
-                            'guesses': (old_meta.get('guesses') or []) + guesses,
-                            'bad': (old_meta.get('bad') or []) + bad})
-                msg = (f'{len(filled)} row(s) of the sheet filled from "{table["sheet"]}". '
-                       + (f'{len(kept)} uploaded row(s) are now waiting in all. '
-                          if len(kept) > len(filled) else '') +
-                       f'Nothing has been posted yet - check the highlighted rows, then '
-                       f'press Post Counts.')
-                if guesses:
-                    msg += ' Matched by a close spelling, check them: ' + _brief(guesses, 3) + '.'
-                if unknown:
-                    msg += ' Not on the medication list, left out: ' + _brief(unknown, 3) + '.'
-                if bad:
-                    msg += ' Not read: ' + _brief(bad, 3) + '.'
-                flash(msg)
+                flash(_stage_count_upload(db, medications, login, st, table))
                 return redirect(url_for('stock_take', stock_take_id=str(st['_id'])))
 
             if action == 'edit_count':
@@ -6877,6 +7612,7 @@ def stock_take() -> ResponseReturnValue:
                           f"({med.get('balance') or 0} now, {delta:+g}). Check what has gone out since the count.")
                     return redirect(back)
                 medications.update_one({'name': name}, {'$inc': {'balance': delta}})
+                _sync_batches(medications, name)
                 variance = new_count - system_then
                 dtype = classify_variance(variance)
                 # The ledger keeps ONE correction per count, dated when the
@@ -6931,11 +7667,12 @@ def stock_take() -> ResponseReturnValue:
                 # filled in needs to travel. The older shape (a med_name
                 # list in row order) is still read.
                 form: Any = request.form
+                up = _draft_get(db, session['user'].get('login'), 'stock_take', str(st['_id']))
+                # Shelf locations an uploaded sheet carried, saved on posting.
+                shelf_rows = [r for r in (up or {}).get('rows') or [] if r.get('location')]
                 if action == 'post_uploaded':
                     # Post the uploaded figures straight from the saved
                     # draft: the browser sends next to nothing.
-                    up = _draft_get(db, session['user'].get('login'), 'stock_take',
-                                    str(st['_id']))
                     form = {}
                     for i, row in enumerate((up or {}).get('rows') or []):
                         form[f'med__{i}'] = row.get('name') or ''
@@ -6943,14 +7680,14 @@ def stock_take() -> ResponseReturnValue:
                         form[f'expiry__{i}'] = row.get('expiry') or ''
                         form[f'batch__{i}'] = row.get('batch') or ''
                         form[f'note__{i}'] = row.get('note') or ''
-                    if not form:
+                    if not form and not shelf_rows:
                         flash('There are no uploaded counts waiting to be posted.')
                         return redirect(url_for('stock_take', stock_take_id=str(st['_id'])))
                 by_row: dict[int, str] = {}
                 for k in form.keys():
                     if k.startswith('med__') and k[5:].isdigit():
                         by_row[int(k[5:])] = str(form.get(k) or '')
-                if not by_row:
+                if not by_row and action == 'count_sheet':
                     by_row = dict(enumerate(request.form.getlist('med_name')))
                 # Rows that are only a tick come as one list of names, one
                 # per line (see the page's script), so ticking a whole
@@ -6969,8 +7706,15 @@ def stock_take() -> ResponseReturnValue:
                 on_file = {m['name']: m for m in medications.find(
                     {'name': {'$in': names}},
                     {'_id': 0, 'name': 1, 'expiry_date': 1, 'batch': 1})}
+                # An item counted batch by batch on an uploaded sheet carries
+                # its batch counts in the waiting figures; they go with its
+                # total as long as the total was not changed on the page.
+                draft_rows = {r['name']: r for r in (up or {}).get('rows') or []}
                 for i, name in sorted(by_row.items()):
                     raw = (form.get(f'counted__{i}') or '').strip()
+                    d_row = draft_rows.get(name) or {}
+                    batch_rows = (d_row['batch_rows'] if d_row.get('batch_rows')
+                                  and raw != '' and raw == str(d_row.get('counted')) else None)
                     expiry = (form.get(f'expiry__{i}') or '').strip()
                     batch = (form.get(f'batch__{i}') or '').strip()
                     agree = form.get(f'agree__{i}') == 'on'
@@ -7010,7 +7754,8 @@ def stock_take() -> ResponseReturnValue:
                     outcome = _record_count(
                         medications, transactions, counts_col, st, name, counted,
                         (form.get(f'note__{i}') or '').strip(), current_user,
-                        expiry=expiry or None, batch=batch or None, agree=agree)
+                        expiry=expiry or None, batch=batch or None, agree=agree,
+                        batch_rows=batch_rows)
                     if outcome is None:
                         skipped += 1
                         continue
@@ -7055,7 +7800,10 @@ def stock_take() -> ResponseReturnValue:
                             f'YYYY-MM-DD form and were not saved.')
                 if skipped:
                     msg += f' {skipped} row(s) skipped as invalid or unknown.'
-                if posted or details_only or confirmed:
+                shelf_saved = _apply_shelf_details(medications, shelf_rows, st) if shelf_rows else 0
+                if shelf_saved:
+                    msg += f' Shelf location saved for {shelf_saved} item(s).'
+                if posted or details_only or confirmed or shelf_saved:
                     # The uploaded figures have been posted or looked over;
                     # what was left unposted goes back to blank boxes.
                     _draft_drop(db, session['user'].get('login'), 'stock_take', str(st['_id']))
@@ -7169,23 +7917,8 @@ def stock_take() -> ResponseReturnValue:
             # check. So agreeing is a tick per row, recorded as "confirmed"
             # rather than "counted", and the register keeps the difference.
             _assign_missing_codes(medications)    # the sheet carries every code
-            sheet_docs = _by_name(medications.find(
-                _active(), {'_id': 0, 'name': 1, 'balance': 1, 'code': 1,
-                            'expiry_date': 1, 'batch': 1,
-                            'category': 1, 'schedule': 1}))
-            med_names = [m['name'] for m in sheet_docs]
-            # Items already counted in THIS stock take drop off the sheet, so
-            # the list shrinks as the work is done and nothing is counted twice
-            # by accident.
-            done = set(counts_col.distinct(
-                'med_name',
-                {'stock_take_id': str(active['_id']), 'counted': {'$ne': None}}))
-            uncounted = [m for m in med_names if m not in done]
-            sheet = [{'name': m['name'], 'code': m.get('code') or '', 'balance': m.get('balance', 0),
-                      'expiry': _expiry_iso(m.get('expiry_date')),
-                      'batch': (m.get('batch') or '').strip(),
-                      'group': _count_group(m)}
-                     for m in sheet_docs if m['name'] not in done]
+            # The groups this stock take covers, in shelf order.
+            med_names, uncounted, sheet = _count_sheet(medications, counts_col, active)
             group_counts = {g: sum(1 for r in sheet if r['group'] == g)
                             for g, _ in COUNT_GROUPS}
             # Figures brought in from an uploaded count sheet, shown in the
@@ -7205,19 +7938,19 @@ def stock_take() -> ResponseReturnValue:
                 title = labels.get(grp, 'Count sheet')
                 slug = ('-' + title.lower().replace(' ', '-')) if grp in labels else ''
                 if request.values.get('format') == 'csv':
-                    # The same sheet as plain CSV, for the Stock Take phone
-                    # app: it imports this, counts item by item, and exports
-                    # the same columns back for the upload here. Expiry is
-                    # written dd/mm/yyyy, the way the app and the upload read it.
+                    # The same sheet as plain CSV, to fill in elsewhere and
+                    # upload back here. Expiry is written dd/mm/yyyy, the way
+                    # the upload reads it.
                     out = io.StringIO()
                     w = csv.writer(out)
                     w.writerow(['Code', 'Medication', 'On system', 'Physical count',
-                                'Expiry date', 'Batch', 'Note', 'Group'])
+                                'Expiry date', 'Batch', 'Note', 'Group', 'Location'])
                     for r in rows_out:
-                        exp = _expiry_iso(r['expiry']) if r['expiry'] else ''
-                        w.writerow([r['code'] or '', r['name'], r['balance'], '',
-                                    datetime.strptime(exp, '%Y-%m-%d').strftime('%d/%m/%Y') if exp else '',
-                                    r['batch'] or '', '', labels.get(r['group'], '')])
+                        for ln in _sheet_lines(r):
+                            exp = _expiry_iso(ln['expiry']) if ln['expiry'] else ''
+                            w.writerow([r['code'] or '', r['name'], ln['balance'], '',
+                                        datetime.strptime(exp, '%Y-%m-%d').strftime('%d/%m/%Y') if exp else '',
+                                        ln['batch'] or '', '', labels.get(r['group'], ''), r['location']])
                     resp = make_response(out.getvalue().encode('utf-8-sig'))
                     resp.headers['Content-Type'] = 'text/csv; charset=utf-8'
                     resp.headers['Content-Disposition'] = (
@@ -7225,15 +7958,21 @@ def stock_take() -> ResponseReturnValue:
                     return resp
                 return _xlsx_download(
                     f"{active['reference']}-count-sheet{slug}.xlsx", title,
-                    ['Code', 'Medication', 'On system', 'Physical count', 'Expiry date', 'Batch', 'Note'],
-                    [[r['code'] or None, r['name'], r['balance'], None, r['expiry'] or None,
-                      r['batch'] or None, None]
-                     for r in rows_out],
+                    ['Code', 'Medication', 'On system', 'Physical count', 'Expiry date', 'Batch', 'Note',
+                     'Location'],
+                    [[r['code'] or None, r['name'], ln['balance'], None, ln['expiry'] or None,
+                      ln['batch'] or None, None, r['location'] or None]
+                     for r in rows_out for ln in _sheet_lines(r)],
                     f"{title} for {active['reference']}, {len(rows_out)} item(s) not yet counted.\n"
                     'Physical count: what is on the shelf. Leave it blank for an item you did '
                     'not count - it stays on the sheet.\n'
+                    'An item with more than one batch on hand has a row per batch: count each '
+                    'batch on its own row. A batch found that is not listed: add a row with the '
+                    'item, its batch, expiry and count.\n'
                     'Expiry date and batch: already filled with what is on file; change them '
                     'only where the pack says something different.\n'
+                    'Location: the shelf (e.g. B3). Type it where it is missing or wrong; the sheet '
+                    'is in shelf order next time.\n'
                     'Then upload it on the stock take page: the counts fill the sheet there '
                     'for checking, and are posted only when you press Post Counts.')
             if request.values.get('export') == 'csv':
@@ -7244,6 +7983,7 @@ def stock_take() -> ResponseReturnValue:
                 active=active, counts=counts, med_names=med_names,
                 uncounted=uncounted, sheet=sheet, sessions=[], upload_draft=upload_draft,
                 count_groups=COUNT_GROUPS, group_counts=group_counts,
+                scope_label=_scope_label(active),
                 agreed_count=sum(1 for c in counts if c.get('variance') == 0),
                 issued_not_recorded=sum(1 for c in counts
                                         if (c.get('variance') or 0) < 0),
@@ -7258,10 +7998,24 @@ def stock_take() -> ResponseReturnValue:
                 {'stock_take_id': sid, 'counted': {'$ne': None}})
             s['discrepancy_lines'] = counts_col.count_documents(
                 {'stock_take_id': sid, 'variance': {'$nin': [0, None]}})
+        # When each group was last counted, so it is plain which is due.
+        group_last: dict[str, Doc] = {}
+        for s in sorted(sessions, key=lambda x: x.get('closed_at') or x.get('started_at') or datetime.min,
+                        reverse=True):
+            for g in _scope_groups(s):
+                if g in group_last:
+                    continue
+                if s.get('status') == 'open':
+                    group_last[g] = {'reference': s['reference'], 'open': True}
+                elif s.get('closed_at'):
+                    group_last[g] = {'reference': s['reference'], 'when': s['closed_at'],
+                                     'days': (datetime.utcnow() - s['closed_at']).days}
+        for s in sessions:
+            s['scope'] = _scope_label(s)
         return render_template(
             'stock_take.html', nav_links=get_nav_links(), message=message,
             active=None, sessions=sessions, counts=[], med_names=[], uncounted=[],
-            sheet=[],
+            sheet=[], count_groups=COUNT_GROUPS, group_last=group_last,
             agreed_count=0, issued_not_recorded=0, recorded_not_issued=0,
         )
 
@@ -7323,13 +8077,47 @@ def _record_agreed_many(medications: Collection, counts_col: Collection, st: Doc
     return len(lines), missing
 
 
+def _count_details(bl: list[Doc], batch: str | None, expiry: str | None) -> None:
+    """What an expiry or batch written on a count line does to the batches.
+
+    An expiry is the earliest found on the shelf: batches older than it are
+    not there, and their stock is this one's. Where nothing older was on
+    file, the earliest batch's date was wrong and is corrected. A batch
+    number not on file renames the earliest batch.
+    """
+    if not _bt.live(bl) and (expiry or batch):
+        # Nothing on hand on file: what was counted is the batch found.
+        bl.append({'batch': _bt.clean_batch(batch), 'expiry': _bt.iso(expiry), 'qty': 0,
+                   'emptied': datetime.utcnow()})
+        return
+    if expiry:
+        exp = _bt.iso(expiry)
+        gone = _bt.drop_before(bl, exp)
+        here = [b for b in _bt.live(bl) if b.get('expiry') == exp]
+        if here:
+            if batch and not any(_bt._same_batch(b.get('batch'), batch) for b in here):
+                here[0]['batch'] = _bt.clean_batch(batch)
+            here[0]['qty'] = _bt._int_if_whole(_bt._num(here[0].get('qty')) + gone)
+        elif gone:
+            _bt.add(bl, batch or '', exp, gone)
+        else:
+            _bt.relabel_earliest(bl, batch, exp)
+    elif batch:
+        if not any(_bt._same_batch(b.get('batch'), batch) for b in _bt.live(bl)):
+            _bt.relabel_earliest(bl, batch, None)
+
+
 def _record_count(medications: Collection, transactions: Collection,
                   counts_col: Collection, st: Doc, med_name: str,
                   counted: float | None, note: str, user: str,
                   expiry: str | None = None,
                   batch: str | None = None,
-                  agree: bool = False) -> Doc | None:
+                  agree: bool = False,
+                  batch_rows: list[Doc] | None = None) -> Doc | None:
     """Apply one line of a stock take. None if the medication is unknown.
+
+    batch_rows: the item counted batch by batch ({'batch', 'expiry', 'qty'}),
+    from a sheet with a row per batch; the count is then their total.
 
     The one place a count is recorded. The single-item path and the count
     sheet both come through here, so the sheet cannot drift into being a
@@ -7355,14 +8143,20 @@ def _record_count(medications: Collection, transactions: Collection,
     rather than counted, so the register never claims a number was written
     down when it was ticked.
     """
+    if batch_rows:
+        # Counted batch by batch: the item's total is what the batches now
+        # hold - those counted at their count, any not on the sheet as they
+        # were.
+        on_file = medications.find_one({'name': med_name}, {'balance': 1, 'batches': 1,
+                                                            'batch': 1, 'expiry_date': 1})
+        if on_file is not None:
+            trial = _bt.counted(_bt.batches_of(on_file), batch_rows)
+            counted = _bt._int_if_whole(sum(_bt._num(b.get('qty')) for b in _bt.live(trial)))
+        expiry = batch = None
     updates: Doc = {}
     if counted is not None:
         updates['balance'] = counted
-    if expiry:
-        updates['expiry_date'] = expiry
-    if batch:
-        updates['batch'] = batch
-    if not updates and not agree:
+    if not updates and not agree and not expiry and not batch:
         return None                     # nothing was entered on this line
 
     if updates:
@@ -7379,6 +8173,23 @@ def _record_count(medications: Collection, transactions: Collection,
             f'Medication "{med_name}" not found during stock take {st["reference"]}.',
             {'med_name': med_name, 'stock_take': st['reference']})
         return None
+    # The batches follow the count. A sheet counted batch by batch sets each
+    # batch; an expiry found on the shelf means nothing older is there; a
+    # batch number that is not on file corrects the one shown. Whatever is
+    # still over or under then comes off, or goes onto, the batch in use.
+    moved = (counted - (before.get('balance') or 0)) if 'balance' in updates else 0
+    if batch_rows:
+        after_bl = _sync_batches(medications, med_name,
+                                 lambda bl: bl.__setitem__(slice(None), _bt.counted(bl, batch_rows)),
+                                 moved=moved)
+    elif expiry or batch:
+        after_bl = _sync_batches(medications, med_name,
+                                 lambda bl: _count_details(bl, batch, expiry), moved=moved)
+    else:
+        after_bl = _sync_batches(medications, med_name, moved=moved) if moved else None
+    shown_now = _bt.shown(after_bl) if after_bl is not None else {}
+    updates.update({k: v for k, v in shown_now.items()
+                    if str(v) != str(before.get(k) or '')})
 
     now = datetime.utcnow()
     system_balance = before.get('balance', 0)
@@ -7422,14 +8233,24 @@ def _record_count(medications: Collection, transactions: Collection,
     changes = []
     if expiry:
         line['expiry_before'] = before.get('expiry_date')
-        line['expiry_after'] = expiry
-        if str(before.get('expiry_date') or '') != expiry:
-            changes.append(f"expiry: {before.get('expiry_date') or '(none)'} -> {expiry}")
+        line['expiry_after'] = updates.get('expiry_date', before.get('expiry_date'))
+        line['expiry_counted'] = expiry
+        if 'expiry_date' in updates and str(before.get('expiry_date') or '') != updates['expiry_date']:
+            changes.append(f"expiry: {before.get('expiry_date') or '(none)'} -> {updates['expiry_date']}")
+        elif 'expiry_date' not in updates and _expiry_iso(before.get('expiry_date')) != _expiry_iso(expiry):
+            changes.append(f"expiry counted {expiry}, earlier {before.get('expiry_date')} kept")
+    if batch_rows:
+        line['batch_counts'] = [{'batch': r.get('batch') or '', 'expiry': _bt.iso(r.get('expiry')),
+                                 'qty': r.get('qty')} for r in batch_rows]
+        changes.append('counted by batch: ' + '; '.join(
+            f"{r.get('batch') or 'no batch'} exp {_bt.iso(r.get('expiry')) or '-'}: {r.get('qty')}"
+            for r in batch_rows))
     if batch:
         line['batch_before'] = before.get('batch')
-        line['batch_after'] = batch
-        if str(before.get('batch') or '') != batch:
-            changes.append(f"batch: {before.get('batch') or '(none)'} -> {batch}")
+        line['batch_after'] = updates.get('batch', before.get('batch'))
+        line['batch_counted'] = batch
+        if 'batch' in updates and str(before.get('batch') or '') != updates['batch']:
+            changes.append(f"batch: {before.get('batch') or '(none)'} -> {updates['batch']}")
     counts_col.insert_one(line)
 
     if balance_change:
@@ -7526,7 +8347,7 @@ def audit_log() -> ResponseReturnValue:
             for e in entries:
                 e['discrepancy_label'] = DISCREPANCY_LABELS.get(e.get('discrepancy_type'), '-')
         elif view == 'warnings':
-            query = {}
+            query = dict(NOT_FOUND_OPEN) if request.args.get('only') == 'unresolved' else {}
             if date_query:
                 query['timestamp'] = date_query
             if search:
@@ -7566,7 +8387,9 @@ def audit_log() -> ResponseReturnValue:
             entries=entries,
             start_date=start_date,
             end_date=end_date,
-            search=search
+            search=search,
+            only=request.args.get('only') or '',
+            unresolved=_unresolved_not_found_count(),
         )
     except ServerSelectionTimeoutError:
         return render_template(
@@ -7575,6 +8398,61 @@ def audit_log() -> ResponseReturnValue:
             message="Database connection failed. Please try again later.",
             view=view, entries=[], start_date=start_date, end_date=end_date, search=search
         ), 500
+
+
+@app.route('/audit/resolve', methods=['POST'])
+@login_required
+def resolve_warnings() -> ResponseReturnValue:
+    """Mark "not found" warnings resolved: the ticked ones, or all that are
+    open. Resolved warnings stay on the log (with who resolved them and
+    when) but no longer count beside the Audit Log link. "Unmark" reopens
+    ticked resolved ones, so they count again."""
+    if session['user'].get('role') != 'admin':
+        flash('Access denied. Only admins can resolve warnings.', 'error')
+        return redirect('/reports')
+    db = get_mongo_client()[DB_NAME]
+    who = session['user'].get('name')
+    if request.form.get('action') == 'unresolve_selected':
+        reopen = []
+        for raw in request.form.getlist('warning_id'):
+            try:
+                reopen.append(ObjectId(raw))
+            except Exception:
+                continue
+        n = db['app_warnings'].update_many(
+            {'_id': {'$in': reopen}, 'resolved': True},
+            {'$set': {'resolved': False, 'reopened_by': who, 'reopened_at': datetime.utcnow()},
+             '$unset': {'resolved_by': '', 'resolved_at': '', 'resolution_note': ''}}).modified_count
+        if n:
+            write_audit_entry('UPDATE', 'app_warning', f'{n} warning(s)',
+                              f'{n} "not found" warning(s) unmarked as resolved by {who}')
+            flash(f'{n} warning(s) reopened: they count beside the Audit Log link again.')
+        else:
+            flash('Tick resolved warnings to unmark first.', 'error')
+        return redirect(url_for('audit_log', view='warnings'))
+    query: Query = dict(NOT_FOUND_OPEN)
+    if request.form.get('action') != 'resolve_all':
+        ids = []
+        for raw in request.form.getlist('warning_id'):
+            try:
+                ids.append(ObjectId(raw))
+            except Exception:
+                continue
+        if not ids:
+            flash('Tick the warnings to mark resolved first.', 'error')
+            return redirect(url_for('audit_log', view='warnings', only='unresolved'))
+        query['_id'] = {'$in': ids}
+    note = ' '.join((request.form.get('note') or '').split())[:200]
+    done = db['app_warnings'].update_many(query, {'$set': {
+        'resolved': True, 'resolved_by': who, 'resolved_at': datetime.utcnow(),
+        **({'resolution_note': note} if note else {})}}).modified_count
+    if done:
+        write_audit_entry('UPDATE', 'app_warning', f'{done} warning(s)',
+                          f'{done} "not found" warning(s) marked resolved by {who}'
+                          + (f': {note}' if note else ''))
+    left = _unresolved_not_found_count()
+    flash(f'{done} warning(s) marked resolved.' + (f' {left} still open.' if left else ' None left open.'))
+    return redirect(url_for('audit_log', view='warnings', only='unresolved' if left else ''))
 
 
 @app.route('/sales/void', methods=['POST'])
@@ -7604,6 +8482,7 @@ def void_sale() -> ResponseReturnValue:
         return redirect(url_for('sales'))
     for tx in db['transactions'].find({'transaction_id': sale['transaction_id'], 'type': 'dispense'}):
         db['medications'].update_one({'name': tx['med_name']}, {'$inc': {'balance': tx['quantity']}})
+        _sync_batches(db['medications'], tx['med_name'])
     db['transactions'].delete_many({'transaction_id': sale['transaction_id'], 'type': 'dispense'})
     write_audit_entry('VOID', 'sale', receipt_no,
                       f'voided by {session["user"]["name"]}: {reason}; '
@@ -7714,14 +8593,14 @@ def edit_receive(receive_id: str) -> ResponseReturnValue:
             except ValueError:
                 pack_price = 0.0
                 problems.append('enter the price per pack')
-            batch = (request.form.get('batch') or '').strip()
-            if not batch:
-                problems.append('enter the batch')
+            # Batch and expiry may still be to come; the line stays flagged.
+            batch = ' '.join((request.form.get('batch') or '').split())
             expiry_date = (request.form.get('expiry_date') or '').strip()
-            try:
-                datetime.strptime(expiry_date, '%Y-%m-%d')
-            except ValueError:
-                problems.append('enter a valid expiry date')
+            if expiry_date:
+                try:
+                    datetime.strptime(expiry_date, '%Y-%m-%d')
+                except ValueError:
+                    problems.append('the expiry date is not a date - leave it blank to add it later')
             new_med = medications.find_one({'name': med_name}) if med_name else None
             if not new_med:
                 problems.append(f'"{med_name}" is not on the medication list - choose it '
@@ -7753,14 +8632,25 @@ def edit_receive(receive_id: str) -> ResponseReturnValue:
             else:
                 price = _unit_price(pack_price, pack_size)
                 line_value = quantity * pack_price / pack_size
+                later = _details_missing(batch, expiry_date)
+                # The batches move with the line: what it put on the shelf
+                # comes off the batch it went onto, and the corrected line
+                # goes onto its own batch.
+                put_on = (lambda bl: _bt.add(bl, batch, expiry_date, quantity,
+                                             pending=str(old_rx['_id']) if later else None))
                 if new_med['name'] == old_med_name:
                     medications.update_one({'name': old_med_name},
                                            {'$inc': {'balance': quantity - old_qty}})
+                    _sync_batches(medications, old_med_name,
+                                  lambda bl: (_receipt_off(old_rx)(bl), put_on(bl)),
+                                  moved=quantity - old_qty)
                 else:
                     medications.update_one({'name': old_med_name},
                                            {'$inc': {'balance': -old_qty}})
+                    _sync_batches(medications, old_med_name, _receipt_off(old_rx), moved=-old_qty)
                     medications.update_one({'name': med_name},
                                            {'$inc': {'balance': quantity}})
+                    _sync_batches(medications, med_name, put_on, moved=quantity)
                 # The item's current batch, expiry and price are this line's only
                 # if it is the item's latest receipt; correcting an old line must
                 # not put a finished batch back on file as the current one.
@@ -7769,8 +8659,7 @@ def edit_receive(receive_id: str) -> ResponseReturnValue:
                 if not latest or latest['_id'] == old_rx['_id'] or \
                         (latest.get('timestamp') or datetime.min) <= (old_rx.get('timestamp') or datetime.min):
                     medications.update_one({'name': med_name}, {'$set': {
-                        'batch': batch, 'price': price, 'expiry_date': expiry_date,
-                        'pack_size': pack_size, 'pack_price': pack_price}})
+                        'price': price, 'pack_size': pack_size, 'pack_price': pack_price}})
                 fields: Doc = {'med_name': med_name, 'quantity': quantity, 'batch': batch,
                                'price': price, 'pack_size': pack_size, 'pack_price': pack_price,
                                'line_value': line_value, 'expiry_date': expiry_date,
@@ -7779,7 +8668,9 @@ def edit_receive(receive_id: str) -> ResponseReturnValue:
                            if k not in ('line_value', 'schedule') and old_rx.get(k) != v}
                 transactions.update_one({'_id': old_rx['_id']}, {
                     '$set': {**fields, 'edited_by': current_user,
-                             'edited_at': datetime.utcnow()},
+                             'edited_at': datetime.utcnow(),
+                             **({'details_pending': later} if later else {})},
+                    **({} if later else {'$unset': {'details_pending': ''}}),
                     '$push': {'corrections': {'at': datetime.utcnow(), 'by': current_user,
                                               'changes': changes}}})
                 said = '; '.join(f"{k} {v['from']} -> {v['to']}" for k, v in changes.items()) \
@@ -7840,6 +8731,7 @@ def delete_receive() -> ResponseReturnValue:
             return redirect(url_for('receive'))
 
         medications.update_one({'name': rx['med_name']}, {'$inc': {'balance': -rx['quantity']}})
+        _sync_batches(medications, rx['med_name'], _receipt_off(rx), moved=-rx['quantity'])
         transactions.delete_one({'_id': oid})
         flash('Receive transaction deleted – stock reduced.', 'success')
     except Exception as e:
@@ -7943,9 +8835,23 @@ def _register_csv_response(kind: str, rows: Iterable[Doc]) -> Response:
 # ---------------------------------------------------------------------
 BACKUP_COLLECTIONS = [
     'medications', 'transactions', 'sales', 'counters', 'deliveries',
-    'stock_takes', 'stock_take_counts', 'temperature_logs', 'users',
+    'stock_takes', 'stock_take_counts', 'temperature_logs', 'medication_errors', 'users',
     'audit_log', 'app_warnings', 'error_logs',
 ]
+# Working copies and the sync's own bookkeeping: not records.
+BACKUP_SKIP = {'form_submissions', 'upload_drafts', 'sync_hashes', 'sync_control'}
+
+
+def _backup_names(db: Any) -> list[str]:
+    """Every collection worth keeping: the known ones in their order, then
+    any other the database holds, so a collection added later is never left
+    out of the backup by being missed from the list."""
+    try:
+        present = set(db.list_collection_names())
+    except Exception:
+        present = set()
+    extra = sorted(present - set(BACKUP_COLLECTIONS) - BACKUP_SKIP)
+    return BACKUP_COLLECTIONS + extra
 
 
 def _json_safe(value: Any) -> Any:
@@ -8006,7 +8912,8 @@ def _backup_archive(db: Database, taken_by: str) -> tuple[str, bytes]:
     buf = io.BytesIO()
     counts: dict[str, Any] = {}
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for name in BACKUP_COLLECTIONS:
+        names = _backup_names(db)
+        for name in names:
             lines = []
             try:
                 for doc in db[name].find():
@@ -8014,7 +8921,7 @@ def _backup_archive(db: Database, taken_by: str) -> tuple[str, bytes]:
                                             ensure_ascii=False))
             except Exception as e:
                 # One unreadable collection must not cost the pharmacy the
-                # other fourteen. Say so in the archive rather than failing.
+                # others. Say so in the archive rather than failing.
                 app.logger.warning(f'backup: {name} unavailable: {e}')
                 zf.writestr(f'{name}.FAILED.txt',
                             f'This collection could not be read: {e}\n')
@@ -8025,7 +8932,7 @@ def _backup_archive(db: Database, taken_by: str) -> tuple[str, bytes]:
         when = local_now().strftime('%Y-%m-%d %H:%M')
         width = max((len(n) for n in counts), default=10)
         rows = '\n'.join(f'    {n.ljust(width)}  {counts[n]}'
-                          for n in BACKUP_COLLECTIONS if n in counts)
+                          for n in names if n in counts)
         zf.writestr('README.txt', BACKUP_README.format(
             when=when, who=taken_by, db=DB_NAME, counts=rows))
         zf.writestr('manifest.json', json.dumps({
@@ -9078,9 +9985,13 @@ except ValueError:
     UPLOAD_WARN_DAYS = 3
 SYNC_HASHES = 'sync_hashes'        # the shop's own bookkeeping: never copied
 SYNC_CONTROL = 'sync_control'      # who is in charge, kept separately on each side
-NOT_COPIED = {SYNC_HASHES, SYNC_CONTROL}
+# form_submissions: a sale form's one-time key, only for that copy's own
+# tills and gone after two days.
+NOT_COPIED = {SYNC_HASHES, SYNC_CONTROL, 'form_submissions'}
 # Records here are only ever added, so a sync fetches just the new ones.
-APPEND_ONLY = {'audit_log', 'error_logs', 'app_warnings', 'sync_log'}
+# (Not app_warnings: a "not found" warning is marked resolved, or unmarked,
+# after it is written, and both copies must agree on its count.)
+APPEND_ONLY = {'audit_log', 'error_logs', 'sync_log'}
 UPLOAD_BATCH = 500
 REFILL_LIST_AHEAD_DAYS = 7         # show patients due within the next week
 REFILL_LIST_BACK_DAYS = 60         # and those up to two months late
@@ -9507,6 +10418,117 @@ def refill_whatsapp() -> ResponseReturnValue:
                            {'$set': {'reminder.whatsapp_at': datetime.utcnow(), 'reminder.whatsapp_by': who}})
     write_audit_entry('UPDATE', 'sale', receipt_no, f'refill reminder sent on WhatsApp by {who}')
     return redirect(wa_link(r.get('phone'), text))
+
+
+SUPPLIER_LIST_HEADINGS = {
+    'supplier': ['supplier'], 'code': ['supplier code', 'their code', 'item code', 'code'],
+    'name': ['supplier s name', 'suppliers name', 'supplier name', 'their name', 'description', 'item name'],
+    'ours': ['our item', 'our medication', 'medication'], 'use': ['use', 'use it', 'yes'],
+}
+
+
+def _supplier_list_rows(upload: Any, active_names: list[str]) -> Doc:
+    """The rows to remember from a checked list of a supplier's products:
+    every sheet with the headings, rows with Use = yes and one of our items."""
+    sheets = _read_upload(upload)
+    by_key = {_match_key(n): n for n in active_names}
+    rows: Docs = []
+    problems: list[str] = []
+    skipped = 0
+    for title, table in sheets:
+        head_at, cols = -1, {}
+        for hi, row in enumerate(table[:10]):
+            found: dict[str, int] = {}
+            for ci, cell in enumerate(row or []):
+                k = _heading_key(cell)
+                for f, words in SUPPLIER_LIST_HEADINGS.items():
+                    if f not in found and k in words:
+                        found[f] = ci
+            if 'ours' in found and ('code' in found or 'name' in found):
+                head_at, cols = hi, found
+                break
+        if head_at < 0:
+            continue
+        for ri, row in enumerate(table[head_at + 1:], start=head_at + 2):
+            def cell(f: str) -> str:
+                i = cols.get(f)
+                return '' if i is None or i >= len(row) or row[i] is None else ' '.join(str(row[i]).split())
+            if 'use' in cols and cell('use').lower() not in ('yes', 'y', 'x', '1', 'true'):
+                skipped += 1
+                continue
+            ours_raw = cell('ours')
+            if not ours_raw:
+                skipped += 1
+                continue
+            ours = by_key.get(_match_key(ours_raw))
+            supplier = cell('supplier') or title
+            if not ours:
+                problems.append(f'{title} row {ri}: "{ours_raw}" is not on our medication list')
+                continue
+            if not cell('code') and not cell('name'):
+                skipped += 1
+                continue
+            rows.append({'supplier': supplier, 'code': cell('code'), 'name': cell('name'), 'ours': ours})
+    if not rows and not problems:
+        raise ValueError('no rows with "Our item" and Use = yes were found - is this the list of matches?')
+    return {'rows': rows[:UPLOAD_MAX_ROWS * 3], 'problems': problems, 'skipped': skipped}
+
+
+@app.route('/supplier-lists', methods=['GET', 'POST'])
+@login_required
+def supplier_lists() -> ResponseReturnValue:
+    """Load a supplier's whole product list, matched to our items, at once."""
+    db = get_mongo_client()[DB_NAME]
+    medications = db['medications']
+    login = session['user'].get('login')
+    if request.method == 'POST':
+        action = request.form.get('action')
+        if action == 'read_list':
+            names = [m['name'] for m in medications.find(_active(), {'_id': 0, 'name': 1})]
+            try:
+                up = _uploaded('sheet')
+                found = _supplier_list_rows(up, names)
+            except ValueError as e:
+                flash(f'The list could not be read: {e}.')
+                return redirect(url_for('supplier_lists'))
+            _draft_put(db, login, 'supplier_list', '', found['rows'],
+                       {'file': getattr(up, 'filename', 'list'), 'problems': found['problems'],
+                        'skipped': found['skipped']})
+            flash(f"Read {len(found['rows'])} product(s). Check them below, then press Save.")
+        elif action == 'save_list':
+            d = _draft_get(db, login, 'supplier_list', '')
+            rows = (d or {}).get('rows') or []
+            by_sup: dict[str, list[tuple[str, str]]] = defaultdict(list)
+            names_: list[tuple[str, str]] = []
+            for r in rows:
+                if r.get('code'):
+                    by_sup[r['supplier']].append((r['code'], r['ours']))
+                if r.get('name'):
+                    names_.append((r['name'], r['ours']))
+            where = 'supplier product list'
+            n_codes = sum(_remember_supplier_codes(medications, sup, pairs, where) for sup, pairs in by_sup.items())
+            n_names = _remember_supplier_names(medications, names_, where)
+            _draft_drop(db, login, 'supplier_list', '')
+            write_audit_entry('UPDATE', 'medication', 'supplier lists',
+                              f'{n_codes} item code(s) and {n_names} invoice name(s) saved from a supplier list')
+            flash(f'Saved: {n_codes} item code(s) and {n_names} invoice name(s) are now matched to our items.')
+        elif action == 'discard_list':
+            _draft_drop(db, login, 'supplier_list', '')
+            flash('The list was discarded. Nothing was saved.')
+        return redirect(url_for('supplier_lists'))
+    flashed = get_flashed_messages()
+    counts: dict[str, int] = defaultdict(int)
+    n_names = 0
+    for m in medications.find({'$or': [{'supplier_codes.0': {'$exists': True}},
+                                       {'supplier_names.0': {'$exists': True}}]},
+                              {'_id': 0, 'supplier_codes': 1, 'supplier_names': 1}):
+        for k in m.get('supplier_codes') or []:
+            counts[k.split('|')[0] or '(no supplier)'] += 1
+        n_names += len(m.get('supplier_names') or [])
+    return render_template('supplier_lists.html', nav_links=get_nav_links(),
+                           message=flashed[0] if flashed else None,
+                           draft=_draft_get(db, login, 'supplier_list', ''),
+                           counts=sorted(counts.items()), names=n_names)
 
 
 # FIX (Bug, regression): init_audit() must run at module level, not inside

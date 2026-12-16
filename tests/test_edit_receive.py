@@ -99,7 +99,10 @@ check('and it is in the audit log', audit.find_one({'target_id': 'DEL-0914', 'ac
 check('the page says it was saved', 'corrected successfully' in r.data.decode())
 check('the delivery details are unchanged', t['supplier'] == 'NDSO' and t['invoice_number'] == 'INV-9')
 m = meds.find_one({'name': 'Amoxicillin caps, 500 mg'})
-check("as the item's latest receipt, its batch and price on file follow", m['batch'] == 'A2' and m['pack_price'] == 48.0)
+# By batch: the 200 of A1 not on this line stay on hand, with the same expiry,
+# so both batches are named.
+check("as the item's latest receipt, its batch and price on file follow", m['batch'] == 'A1, A2' and m['pack_price'] == 48.0,
+      m.get('batch'))
 check('the schedule stays as the medication has it', t['schedule'] == 'not controlled')
 
 print('\n--- 3. Nothing moves when the form is wrong ---')
@@ -133,7 +136,8 @@ txs.insert_one({'type': 'receive', 'med_name': 'Amoxicillin caps, 500 mg', 'quan
 meds.update_one({'name': 'Amoxicillin caps, 500 mg'}, {'$set': {'batch': 'A9', 'pack_price': 60.0}})
 save(rid, batch='A1-corrected')
 m = meds.find_one({'name': 'Amoxicillin caps, 500 mg'})
-check('correcting an old receipt does not put its batch back on file as current', m['batch'] == 'A9')
+check('correcting an old receipt does not put its batch back on file as current',
+      m['batch'].split(', ')[0] == 'A9', m.get('batch'))
 
 print('\n--- 6. A line from before deliveries ---')
 reset()

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Supplier Product Lists &middot; The Healing Hub Pharmacy{% endblock %}
+{% block heading %}Supplier Product Lists{% endblock %}
+{% block content %}
+{% if message %}<p class="message {% if 'saved' in message|lower %}success{% else %}error{% endif %}">{{ message }}</p>{% endif %}
+
+<p>A supplier's products matched to our items, so that supplier's invoices are matched by themselves:
+by the supplier's item code, and by the name the invoice gives. Matches made while receiving are
+remembered too; a list loads many at once. (<a href="{{ url_for('receive') }}">Back to Receiving</a>)</p>
+
+{% from "_uploads.html" import upload_box, upload_styles %}
+{{ upload_styles() }}
+{% call upload_box(url_for('supplier_lists'), 'Load a checked list', 'read_list', {}, '',
+                   'The spreadsheet of matches: a sheet per supplier with the columns Supplier, Supplier code,
+                    Supplier\'s name, Our item and Use. Rows with Use = yes are loaded.',
+                   button='Read List') %}{% endcall %}
+
+{% if draft and draft.rows %}
+<h3>Read from &ldquo;{{ draft.meta.file }}&rdquo; &mdash; check, then save</h3>
+<p style="font-size:13px;">{{ draft.rows|length }} product(s) to remember{% if draft.meta.skipped %};
+{{ draft.meta.skipped }} row(s) left out{% endif %}. Nothing is saved until you press Save.</p>
+{% if draft.meta.problems %}<ul class="message error" style="list-style:none;">
+{% for p in draft.meta.problems[:12] %}<li>{{ p }}</li>{% endfor %}
+{% if draft.meta.problems|length > 12 %}<li>... and {{ draft.meta.problems|length - 12 }} more</li>{% endif %}</ul>{% endif %}
+<div class="table-scroll" style="max-height:420px;"><table>
+<thead><tr><th>Supplier</th><th>Their code</th><th>Their name</th><th>Our item</th></tr></thead>
+<tbody>{% for r in draft.rows[:400] %}<tr><td>{{ r.supplier }}</td><td>{{ r.code }}</td><td>{{ r.name }}</td><td>{{ r.ours }}</td></tr>{% endfor %}
+{% if draft.rows|length > 400 %}<tr><td colspan="4">... and {{ draft.rows|length - 400 }} more</td></tr>{% endif %}</tbody>
+</table></div>
+<form method="POST" action="{{ url_for('supplier_lists') }}" style="display:inline-block;background:none;box-shadow:none;">
+    <input type="hidden" name="action" value="save_list">
+    <input type="submit" value="Save These Matches">
+</form>
+<form method="POST" action="{{ url_for('supplier_lists') }}" style="display:inline-block;background:none;box-shadow:none;">
+    <input type="hidden" name="action" value="discard_list">
+    <button type="submit" class="delete-btn">Discard</button>
+</form>
+{% endif %}
+
+<h3>Remembered now</h3>
+{% if counts %}
+<table><thead><tr><th>Supplier</th><th>Item codes</th></tr></thead><tbody>
+{% for s, n in counts %}<tr><td>{{ s }}</td><td>{{ n }}</td></tr>{% endfor %}</tbody></table>
+<p style="font-size:13px;">Invoice names remembered: {{ names }}. A delivery's supplier is matched ignoring case,
+punctuation and &ldquo;(Pty) Ltd&rdquo;, so &ldquo;Pharma Beyond (Pty) Ltd&rdquo; and &ldquo;PHARMA BEYOND&rdquo; are one supplier.</p>
+{% else %}<p>Nothing yet.</p>{% endif %}
+{% endblock %}

@@ -1,0 +1,87 @@
+{#- The shelf balance under a medication box as an item is typed or picked,
+    as on the dispensing page. Any input with data-stock gets it:
+      data-stock="out"  stock leaving (issue, loss): warns when the quantity
+                        in the same row or form is more than is on hand;
+      data-stock="in"   stock arriving (receive): the balance only.
+    data-stock-note adds a few words after the figure. Asked of /api/stock
+    each time, so a dispense at another counter a minute ago is counted.
+    Only shown, never enforced: the server decides what can be saved. -#}
+<script>
+(function () {
+    const cache = {};
+    async function stockOf(name) {
+        const hit = cache[name];
+        if (hit && Date.now() - hit.at < 30000) return hit.data;
+        try {
+            const res = await fetch('/api/stock?name=' + encodeURIComponent(name));
+            const data = res.ok ? await res.json() : null;
+            cache[name] = {at: Date.now(), data: data};
+            return data;
+        } catch (e) { return null; }
+    }
+    function noteFor(input) {
+        let el = input.nextElementSibling;
+        if (el && el.classList.contains('stock-hint')) return el;
+        el = document.createElement('small');
+        el.className = 'stock-hint';
+        el.setAttribute('aria-live', 'polite');
+        el.style.display = 'block';
+        el.style.fontSize = '13px';
+        input.insertAdjacentElement('afterend', el);
+        return el;
+    }
+    function quantityFor(input) {
+        const box = input.closest('tr') || input.closest('form');
+        const q = box && box.querySelector('input[name="quantity"]');
+        return q ? (parseInt(q.value, 10) || 0) : 0;
+    }
+    function paint(el, text, level) {
+        el.textContent = text;
+        el.style.color = level === 'low' ? '#b91c1c' : level === 'warn' ? '#92400e' : '#155724';
+        el.style.fontWeight = level === 'low' ? 'bold' : 'normal';
+    }
+    async function show(input) {
+        const name = input.value.trim(), el = noteFor(input);
+        if (!name) { el.textContent = ''; return; }
+        const d = await stockOf(name);
+        if (input.value.trim() !== name) return;          // changed while we asked
+        if (!d || !d.found) {
+            paint(el, d && d.error ? '' : 'Not on the medication list', 'warn');
+            return;
+        }
+        let text = 'On hand: ' + d.balance, level = '';
+        if (input.dataset.stockNote) text += ' ' + input.dataset.stockNote;
+        if (input.dataset.stock === 'out') {
+            const wanted = quantityFor(input);
+            if (d.balance <= 0) { text = 'Out of stock (on hand: ' + d.balance + ')'; level = 'low'; }
+            else if (wanted > d.balance) { text += ' — less than the ' + wanted + ' entered'; level = 'low'; }
+        }
+        if (d.expiry_days !== null && d.expiry_days !== undefined) {
+            if (d.expiry_days < 0) { text += ' · EXPIRED ' + d.expiry; level = 'low'; }
+            else if (d.expiry_days <= 90) { text += ' · expires ' + d.expiry; if (!level) level = 'warn'; }
+        }
+        paint(el, text, level);
+    }
+    let t = null;
+    function onEdit(e) {
+        let input = e.target;
+        if (input.name === 'quantity') {
+            const box = input.closest('tr') || input.closest('form');
+            input = box && box.querySelector('input[data-stock="out"]');
+        }
+        if (!input || !input.matches('input[data-stock]')) return;
+        clearTimeout(t);
+        t = setTimeout(function () { show(input); }, 250);
+    }
+    document.addEventListener('input', onEdit);
+    document.addEventListener('change', onEdit);
+    document.addEventListener('DOMContentLoaded', function () {
+        // Boxes already filled (an uploaded invoice, a form sent back):
+        // the first 60, so a long invoice does not send hundreds of requests.
+        const filled = Array.from(document.querySelectorAll('input[data-stock]')).filter(function (i) {
+            return i.value.trim();
+        });
+        filled.slice(0, 60).forEach(show);
+    });
+})();
+</script>

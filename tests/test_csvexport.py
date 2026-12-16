@@ -60,9 +60,13 @@ def rows_of(resp):
 # Quantities below are all POSITIVE: the app records the direction in the
 # transaction type, not the sign, and the inventory report's reconciliation
 # (beginning + received - issued = current) depends on that convention.
-MONTH_START = A.local_now().replace(day=1, hour=8, minute=0,
-                                    second=0, microsecond=0)
 NOW = A.local_now()
+# The records are dated a few hours ago and the reports asked for from two
+# days back, so the test means the same on any day - including the 1st of a
+# month, when 'the start of this month plus a day' is still tomorrow.
+START = NOW - timedelta(days=2)
+# Morphine is in date: two years from now, whatever today is.
+IN_DATE = f'{NOW.year + 2}-11-30'
 
 
 def seed():
@@ -74,7 +78,7 @@ def seed():
          'expiry_date': '2027-03-31', 'batch': 'AX1', 'category': 'general',
          'pack_size': 100, 'pack_price': 150.0, 'supplier': 'NDSO'},
         {'name': 'Morphine, 10 mg', 'balance': 8, 'price': 20.0,
-         'expiry_date': '2026-11-30', 'batch': 'MO2', 'category': 'controlled',
+         'expiry_date': IN_DATE, 'batch': 'MO2', 'category': 'controlled',
          'pack_size': 10, 'pack_price': 200.0, 'supplier': 'NDSO'},
         {'name': 'Expired Thing, 5 mg', 'balance': 4, 'price': 2.0,
          'expiry_date': '2020-01-31', 'batch': 'EX3', 'category': 'general',
@@ -83,7 +87,7 @@ def seed():
          'expiry_date': '2028-01-31', 'batch': 'NL4', 'category': 'general',
          'pack_size': 50, 'pack_price': 50.0, 'supplier': 'NDSO'},
     ])
-    t = MONTH_START + timedelta(days=1)
+    t = NOW - timedelta(hours=7)
     txs.insert_many([
         {'type': 'receive', 'med_name': 'Amoxicillin, 250 mg', 'quantity': 100,
          'price': 1.5, 'line_value': 150.0, 'batch': 'AX1',
@@ -115,7 +119,7 @@ def seed():
     ])
 
 
-RANGE = {'start_date': MONTH_START.strftime('%Y-%m-%d'),
+RANGE = {'start_date': START.strftime('%Y-%m-%d'),
          'end_date': NOW.strftime('%Y-%m-%d')}
 
 seed()

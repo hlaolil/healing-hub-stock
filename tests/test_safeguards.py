@@ -57,6 +57,10 @@ txs.insert_one({'type': 'dispense', 'patient': "O'Brien", 'quantity': 10,
                 'med_name': 'Paracetamol tabs, 500 mg', 'price': 0.18,
                 'diagnoses': ['URTI', 'Fever'], 'timestamp': datetime(2026, 3, 4, 17, 5),
                 'nested': {'a': [1, {'b': 2}]}})
+db['medication_errors'].insert_one({'date': '2026-12-01', 'note': 'wrong strength'})
+db['some_future_list'].insert_one({'x': 1})
+db['form_submissions'].insert_one({'_id': 'k', 'at': datetime.utcnow()})
+db['sync_hashes'].insert_one({'_id': 'k', 'h': 'x'})
 r = c.get('/backup')
 check('it downloads', r.headers.get('Content-Type') == 'application/zip',
       r.headers.get('Content-Type'))
@@ -69,6 +73,12 @@ names = z.namelist()
 for col in ['medications', 'transactions', 'sales', 'temperature_logs',
             'audit_log', 'users']:
     check(f'{col} is in the archive', f'{col}.jsonl' in names, str(names))
+check('medication errors are in the archive (they were left out before)',
+      'medication_errors.jsonl' in names, str(names))
+check('a collection added later is backed up without being listed',
+      'some_future_list.jsonl' in names, str(names))
+check('working copies and sync bookkeeping are not',
+      'form_submissions.jsonl' not in names and 'sync_hashes.jsonl' not in names, str(names))
 check('with a README for whoever has to use it', 'README.txt' in names)
 check('and a manifest saying what is in it', 'manifest.json' in names)
 

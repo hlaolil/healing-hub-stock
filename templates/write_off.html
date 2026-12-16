@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Write-offs &middot; The Healing Hub Pharmacy{% endblock %}
 {% block heading %}Write-offs (damage &amp; loss){% endblock %}
-{% block content %}{% include "_medication_options.html" %}
+{% block content %}{% include "_medication_options.html" %}{% include "_stock_hint.html" %}
 {% if message %}<p class="message {% if 'recorded' in message|lower %}success{% else %}error{% endif %}">{{ message }}</p>{% endif %}
 <p>For stock that is broken, spoiled or lost. Expired stock is removed from
 Reports &rarr; Expired Stock on Shelf. A write-off reduces the balance and is
@@ -10,7 +10,7 @@ request buy more.</p>
 <form method="POST" action="{{ url_for('write_off') }}">
     <div class="common-section">
         <div><label>Medication:</label>
-            <input name="med_name" list="wo_meds" required></div>
+            <input name="med_name" list="wo_meds" data-stock="out" required autocomplete="off"></div>
         <div><label>Quantity (single units):</label>
             <input name="quantity" type="number" min="1" required></div>
         <div><label>Reason:</label>

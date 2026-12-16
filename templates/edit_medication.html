@@ -28,6 +28,12 @@ balance, run a stock take and enter the physical count.</p>
                    placeholder="e.g. MED-0042 or the official code" style="text-transform:uppercase;">
             <small>Stays with the item if the name changes. Type over it to use an official code.</small>
         </div>
+        <div>
+            <label>Shelf Location (optional):</label>
+            <input name="location" value="{{ med_data.get('location') or '' if med_data else '' }}" maxlength="30"
+                   placeholder="e.g. B3" style="text-transform:uppercase;">
+            <small>The stock take count sheet lists items in shelf order.</small>
+        </div>
         {# FIX (Data integrity): the Balance field used to live here, and writing to
    it changed stock with NO transaction behind it — the one remaining way to
    move stock without a trace, which is exactly what the stock take, the
@@ -61,6 +67,17 @@ balance, run a stock take and enter the physical count.</p>
             <label>Expiry Date (YYYY-MM-DD):</label>
             <input name="expiry_date" type="date" value="{{ med_data.expiry_date if med_data else '' }}" required>
         </div>
+        {% if med_data %}{% set on_hand = med_data|on_hand_batches %}{% if on_hand %}
+        <div class="batches-on-hand" style="grid-column:1/-1; font-size:13px;">
+            <label>Batches on hand (used earliest expiry first):</label>
+            <table style="width:auto;"><tr><th>Batch</th><th>Expiry</th><th>Quantity</th></tr>
+            {% for b in on_hand %}<tr><td>{{ b.batch or ('to come' if b.pending else '-') }}</td>
+                <td>{{ b.expiry or ('to come' if b.pending else '-') }}</td><td>{{ b.qty }}</td></tr>{% endfor %}
+            </table>
+            <small>The batch and expiry above are the earliest batch's. Changing them corrects that batch;
+                the quantities are put right by a stock take.</small>
+        </div>
+        {% endif %}{% endif %}
         <div>
             <label>Schedule:</label>
             <select name="schedule" required>

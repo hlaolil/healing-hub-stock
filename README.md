@@ -10,9 +10,9 @@ Adapted from the HealthRecords clinic pharmacy app. The clinic-only parts (depar
 | --- | --- |
 | **Point of Sale** (`/sell`) | Ring up a basket, take payment (Cash, M-Pesa, EcoCash, Card, Medical aid), print a receipt. Stock drops automatically. |
 | **Sales** (`/sales`) | Today's cash-up by payment method, gross profit (admins), every receipt, CSV download. Admins can void a sale, which returns its stock. |
-| **Receiving** | Deliveries against supplier orders and invoices; sets each item's cost. |
+| **Receiving** | Deliveries against supplier orders and invoices; sets each item's cost. Suppliers' names and item codes are remembered once matched (or loaded from a supplier's product list), so their next invoice matches by itself. |
 | **Write-offs** | Damaged, spoiled or lost stock (expired stock is cleared from Reports). |
-| **Stock Take** | Count the shelves and correct the balances, with variances recorded. |
+| **Stock Take** | Count all the shelves or some groups (with when each was last counted), on count sheets in shelf order, and correct the balances, with variances recorded. |
 | **Temperature** | Morning and afternoon max/min readings for the dispensary, stores and fridge. |
 | **Reports** | Stock on hand, expiry, losses, unmet demand, inventory with AMC, order request, receive list, controlled drug register, period report. |
 | **Dashboard** | Monthly movement, stock value, fill rate, expiring stock. |
