@@ -67,6 +67,10 @@ change is kept with the line and in the audit log. The schedule comes from the
 medication &mdash; change it under Edit Medication.</p>
 <form method="POST" action="{{ url_for('edit_receive', receive_id=rx_data.receive_id) }}" class="receive-form">
     <input type="hidden" name="receive_id" value="{{ rx_data.receive_id }}">
+    {# The list's filters, so saving goes back to the same list. #}
+    <input type="hidden" name="start_date" value="{{ start_date or '' }}">
+    <input type="hidden" name="end_date"   value="{{ end_date   or '' }}">
+    <input type="hidden" name="search"     value="{{ search     or '' }}">
     <div class="common-section">
         <div><label>Medication:</label>
             <input name="med_name" id="med_name" list="med_suggestions" value="{{ rx_data.med_name }}" data-stock="in" data-stock-note="(this receipt included)" required autocomplete="off"></div>
@@ -589,6 +593,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 medDefaults = res.ok ? await res.json() : {};
             } catch (e) { medDefaults = {}; }
         }
+        // Correcting a line: its pack size is what was recorded, so it is
+        // only refilled when the medication itself is changed.
+        if (nameInput.defaultValue && nameInput.value === nameInput.defaultValue) return;
         const d = medDefaults[nameInput.value.trim()];
         if (!d) return;
         const form = nameInput.closest('form') || document;
@@ -617,6 +624,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     // browser, per tab, and cleared the moment the line is accepted.
     var LINE_KEY = 'delivery-line-draft';
     var LINE_POSTED = {{ (request.args.get('line_added') == '1')|tojson }};
+    // BUG: the draft code took whichever form had a medication box, so on
+    // Correct a Receive Line it filled the line being corrected with a
+    // half-typed delivery line from earlier (wrong item, quantity, batch,
+    // saved as such if not noticed), and the correction was in turn kept as
+    // a draft that turned up on the next delivery's new-line form. A draft
+    // belongs to adding a line only.
+    var LINE_EDITING = {{ (rx_data is defined and rx_data is not none)|tojson }};
     var LINE_FIELDS = ['med_name', 'quantity', 'pack_size', 'pack_price',
                        'batch', 'expiry_date'];
 
@@ -673,6 +687,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // the page came back, which is the one moment it exists for. The server
     // knows the answer, so it says so in the redirect instead of the page being
     // asked to guess from its own prose.
+    if (LINE_EDITING) return;
     if (LINE_POSTED) {
         lineDraftClear();
     } else if (lineForm()) {

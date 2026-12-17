@@ -153,6 +153,72 @@ c.post(f'/edit-receive/{lid}', data={'med_name': 'Morphine tabs, 10mg', 'quantit
        'order_number': 'O1', 'supplier': 'S2', 'invoice_number': 'I1'})
 check('and they can be corrected', txs.find_one({'_id': A.ObjectId(lid)})['supplier'] == 'S2')
 
+print('\n--- 7. A half-typed delivery line in the same tab ---')
+# Asked: "there is something wrong with edit receive". The delivery page's
+# draft code took any form with a medication box, so the line being corrected
+# was filled with a half-typed line from earlier, and the correction was kept
+# as a draft for the next delivery. Run the page's own script to see.
+import re as _re, json as _json, subprocess as _sp, shutil as _sh
+rid = reset()
+page = c.get(f'/edit-receive/{rid}').data.decode()
+script = next((x for x in _re.findall(r'<script>(.*?)</script>', page, _re.S)
+               if 'delivery-line-draft' in x), None)
+check('the edit page says it is correcting, not adding', 'var LINE_EDITING = true;' in page)
+node = _sh.which('node')
+if script and node:
+    stub = r"""
+const store = {'delivery-line-draft': JSON.stringify({med_name: 'Morphine tabs, 10mg',
+  quantity: '7', pack_size: '10', pack_price: '20', batch: 'DRAFT', expiry_date: '2030-01-01'})};
+global.sessionStorage = {getItem: k => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); }, removeItem: k => { delete store[k]; }};
+const listeners = [];
+const form = {querySelector: s => { const m = s.match(/name="([a-z_]+)"/); return m ? (inputs[m[1]] || null) : null; },
+              addEventListener: (e, f) => listeners.push(f)};
+const inputs = {};
+for (const [k, v] of Object.entries({med_name: 'Amoxicillin caps, 500 mg', quantity: '100',
+     pack_size: '100', pack_price: '50.00', batch: 'A1', expiry_date: '2028-01-31'}))
+  inputs[k] = {value: v, defaultValue: v, dataset: {}, style: {}, closest: () => form, addEventListener() {}};
+let ready = null;
+global.document = {getElementById: id => id === 'med_name' ? inputs.med_name
+                     : id === 'med_suggestions' ? {options: [], appendChild() {}} : null,
+  querySelector: s => form.querySelector(s), querySelectorAll: s => { const e = form.querySelector(s); return e ? [e] : []; },
+  createElement: () => ({style: {}}), addEventListener: (e, f) => { if (e === 'DOMContentLoaded') ready = f; }};
+global.getMedicationOptions = async () => [];
+global.fetch = async () => ({ok: true, json: async () => ({})});
+""" + script + r"""
+ready().then(() => {
+  inputs.quantity.value = '90';
+  listeners.forEach(f => f());
+  console.log(JSON.stringify({med: inputs.med_name.value, qty: inputs.quantity.value,
+    batch: inputs.batch.value, draft: store['delivery-line-draft']}));
+});
+"""
+    r = _sp.run([node, '-e', stub], capture_output=True, text=True, timeout=60)
+    out = _json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else None
+    check('the script runs', out is not None, r.stderr[:300])
+    if out:
+        check('the line keeps its own medication', out['med'] == 'Amoxicillin caps, 500 mg', str(out))
+        check('and its own batch', out['batch'] == 'A1', str(out))
+        check('the correction is not kept as a delivery draft',
+              'DRAFT' in (out['draft'] or ''), str(out))
+else:
+    check('the draft script is on the page and node is available', False,
+          f'script={script is not None} node={node}')
+r = c.post(f'/edit-receive/{reset()}', data={
+    'med_name': 'Amoxicillin caps, 500 mg', 'quantity': '100', 'pack_size': '100',
+    'pack_price': '50.00', 'batch': 'A1', 'expiry_date': '2028-01-31'})
+check('a delivery line goes back to its delivery', 'delivery_id=' in r.headers.get('Location', ''))
+legacy = str(txs.insert_one({'type': 'receive', 'med_name': 'Amoxicillin caps, 500 mg', 'quantity': 5,
+                             'batch': 'Z', 'price': 0.5, 'expiry_date': '2028-01-31', 'supplier': 'S',
+                             'order_number': 'O', 'invoice_number': 'I', 'stock_receiver': 'R',
+                             'user': 'x', 'timestamp': SEPT}).inserted_id)
+r = c.post(f'/edit-receive/{legacy}', data={
+    'med_name': 'Amoxicillin caps, 500 mg', 'quantity': '5', 'pack_size': '1', 'pack_price': '0.5',
+    'batch': 'Z', 'expiry_date': '2028-01-31', 'start_date': '2026-09-01', 'search': 'Amox'})
+check('saving goes back to the same filtered list',
+      'start_date=2026-09-01' in r.headers.get('Location', '')
+      and 'search=Amox' in r.headers.get('Location', ''), r.headers.get('Location', ''))
+
 print(f"\n=========  {len(PASS)} passed, {len(FAIL)} failed  =========")
 if FAIL:
     for f in FAIL:
